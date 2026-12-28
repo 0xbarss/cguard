@@ -1,6 +1,9 @@
 # Documentation
 docs/*
 
+# Build artifacts
+build/
+
 # Prerequisites
 *.d
 
