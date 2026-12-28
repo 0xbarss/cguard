@@ -60,6 +60,17 @@ if(LLVM_CONFIG_EXECUTABLE)
     endif()
 endif()
 
+find_program(CLANG_EXECUTABLE clang)
+set(CGUARD_CLANG_RESOURCE_DIR "")
+if(CLANG_EXECUTABLE)
+    execute_process(
+        COMMAND ${CLANG_EXECUTABLE} -print-resource-dir
+        OUTPUT_VARIABLE CGUARD_CLANG_RESOURCE_DIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+endif()
+
 find_path(LIBCLANG_INCLUDE_DIR
     NAMES clang-c/Index.h
     HINTS ${CGUARD_LLVM_INCLUDE_HINTS}
@@ -95,6 +106,7 @@ target_compile_definitions(cguard_core
         CGUARD_VERSION="${PROJECT_VERSION}"
     PRIVATE
         _POSIX_C_SOURCE=200809L
+        CGUARD_CLANG_RESOURCE_DIR="${CGUARD_CLANG_RESOURCE_DIR}"
 )
 target_link_libraries(cguard_core
     PUBLIC
@@ -135,4 +147,14 @@ if(BUILD_TESTING)
             CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
     )
     add_test(NAME cguard_unit_frontend_test COMMAND cguard_unit_frontend_test)
+
+    add_executable(cguard_integration_frontend_eval_test tests/integration/test_frontend_eval.c)
+    target_link_libraries(cguard_integration_frontend_eval_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_integration_frontend_eval_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            CGUARD_TEST_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    add_test(NAME cguard_integration_frontend_eval_test
+        COMMAND cguard_integration_frontend_eval_test)
 endif()

@@ -14,6 +14,7 @@
 
 typedef struct cg_visit_ctx {
     cg_frontend_unit_t *unit;
+    CXFile main_file;
     size_t symbol_cap;
     bool oom;
 } cg_visit_ctx_t;
@@ -50,7 +51,7 @@ static bool cg_extract_location(CXSourceLocation cx_loc, cg_source_loc_t *out_lo
     unsigned int line = 0;
     unsigned int column = 0;
     unsigned int offset = 0;
-    clang_getSpellingLocation(cx_loc, &cx_file, &line, &column, &offset);
+    clang_getExpansionLocation(cx_loc, &cx_file, &line, &column, &offset);
 
     out_loc->line = line;
     out_loc->column = column;
@@ -103,38 +104,86 @@ void cg_frontend_unit_free(cg_frontend_unit_t *unit) {
     cg_frontend_unit_init(unit);
 }
 
+static bool cg_is_source_arg(const cg_translation_unit_t *trans_unit, const char *arg) {
+    if (trans_unit->file == NULL || arg == NULL || arg[0] == '-') {
+        return false;
+    }
+    if (strcmp(arg, trans_unit->file) == 0) {
+        return true;
+    }
+    const char *base = strrchr(trans_unit->file, '/');
+    if (base != NULL && strcmp(arg, base + 1) == 0) {
+        return true;
+    }
+    if (trans_unit->directory != NULL) {
+        size_t dir_len = strlen(trans_unit->directory);
+        size_t arg_len = strlen(arg);
+        size_t file_len = strlen(trans_unit->file);
+        if (dir_len + 1U + arg_len == file_len &&
+            strncmp(trans_unit->file, trans_unit->directory, dir_len) == 0 &&
+            trans_unit->file[dir_len] == '/' && strcmp(trans_unit->file + dir_len + 1U, arg) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cg_has_resource_dir_arg(const cg_translation_unit_t *trans_unit) {
+    if (trans_unit->arguments == NULL) {
+        return false;
+    }
+    for (size_t idx = 0; idx < trans_unit->argument_count; ++idx) {
+        const char *arg = trans_unit->arguments[idx];
+        if (arg != NULL &&
+            (strcmp(arg, "-resource-dir") == 0 || strncmp(arg, "-resource-dir=", 14) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool cg_build_clang_args(const cg_translation_unit_t *trans_unit, const char ***out_args,
                                 int *out_count) {
     *out_args = NULL;
     *out_count = 0;
-    if (trans_unit->arguments == NULL || trans_unit->argument_count == 0) {
+
+    bool has_dir = (trans_unit->directory != NULL && trans_unit->directory[0] != '\0');
+    bool add_resource_dir =
+        (CGUARD_CLANG_RESOURCE_DIR[0] != '\0' && !cg_has_resource_dir_arg(trans_unit));
+    size_t extra = (has_dir ? 2U : 0U) + (add_resource_dir ? 2U : 0U);
+    if ((trans_unit->arguments == NULL || trans_unit->argument_count == 0) && extra == 0U) {
         return true;
     }
 
-    const char **filtered = (const char **)calloc(trans_unit->argument_count, sizeof(const char *));
+    size_t capacity = trans_unit->argument_count + extra;
+    const char **filtered = (const char **)calloc(capacity, sizeof(const char *));
     if (filtered == NULL) {
         return false;
     }
 
     int count = 0;
+    if (has_dir) {
+        filtered[count++] = "-working-directory";
+        filtered[count++] = trans_unit->directory;
+    }
+    if (add_resource_dir) {
+        filtered[count++] = "-resource-dir";
+        filtered[count++] = CGUARD_CLANG_RESOURCE_DIR;
+    }
+
     size_t start_idx = 0;
-    if (trans_unit->arguments[0] != NULL && trans_unit->arguments[0][0] != '-') {
+    if (trans_unit->argument_count > 0 && trans_unit->arguments != NULL &&
+        trans_unit->arguments[0] != NULL && trans_unit->arguments[0][0] != '-') {
         start_idx = 1;
     }
 
     for (size_t idx = start_idx; idx < trans_unit->argument_count; ++idx) {
         const char *arg = trans_unit->arguments[idx];
-        if (arg == NULL) {
-            continue;
-        }
-        if (strcmp(arg, "-c") == 0) {
+        if (arg == NULL || strcmp(arg, "-c") == 0 || cg_is_source_arg(trans_unit, arg)) {
             continue;
         }
         if (strcmp(arg, "-o") == 0) {
             ++idx;
-            continue;
-        }
-        if (trans_unit->file != NULL && strcmp(arg, trans_unit->file) == 0) {
             continue;
         }
         filtered[count++] = arg;
@@ -252,7 +301,15 @@ static enum CXChildVisitResult cg_ast_visitor(CXCursor cursor, CXCursor parent,
     }
 
     CXSourceLocation cx_loc = clang_getCursorLocation(cursor);
-    if (!clang_Location_isFromMainFile(cx_loc)) {
+    bool in_main = false;
+    if (ctx->main_file != NULL) {
+        CXFile exp_file = NULL;
+        clang_getExpansionLocation(cx_loc, &exp_file, NULL, NULL, NULL);
+        in_main = (exp_file != NULL && clang_File_isEqual(exp_file, ctx->main_file));
+    } else {
+        in_main = clang_Location_isFromMainFile(cx_loc);
+    }
+    if (!in_main) {
         return CXChildVisit_Continue;
     }
 
@@ -322,6 +379,7 @@ bool cg_frontend_parse_unit(const cg_translation_unit_t *trans_unit, cg_frontend
 
     cg_visit_ctx_t visit_ctx = {
         .unit = out_unit,
+        .main_file = clang_getFile(cx_unit, trans_unit->file),
         .symbol_cap = 0,
         .oom = false,
     };
