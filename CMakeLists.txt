@@ -90,6 +90,9 @@ endif()
 add_library(cguard_core STATIC
     src/cli/cli.c
     src/frontend/frontend.c
+    src/ir/ir_expr.c
+    src/ir/ir_module.c
+    src/ir/ir_stmt.c
     src/project/compile_commands.c
     src/project/project.c
 )
@@ -147,6 +150,10 @@ if(BUILD_TESTING)
             CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
     )
     add_test(NAME cguard_unit_frontend_test COMMAND cguard_unit_frontend_test)
+
+    add_executable(cguard_unit_ir_test tests/unit/test_ir.c)
+    target_link_libraries(cguard_unit_ir_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_ir_test COMMAND cguard_unit_ir_test)
 
     add_executable(cguard_integration_frontend_eval_test tests/integration/test_frontend_eval.c)
     target_link_libraries(cguard_integration_frontend_eval_test PRIVATE cguard_core)
