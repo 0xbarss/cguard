@@ -36,14 +36,59 @@ endif()
 
 include(CTest)
 
+find_program(LLVM_CONFIG_EXECUTABLE NAMES llvm-config)
+set(CGUARD_LLVM_INCLUDE_HINTS "")
+set(CGUARD_LLVM_LIB_HINTS "")
+if(LLVM_CONFIG_EXECUTABLE)
+    execute_process(
+        COMMAND ${LLVM_CONFIG_EXECUTABLE} --includedir
+        OUTPUT_VARIABLE CGUARD_LLVM_INCLUDEDIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    execute_process(
+        COMMAND ${LLVM_CONFIG_EXECUTABLE} --libdir
+        OUTPUT_VARIABLE CGUARD_LLVM_LIBDIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(CGUARD_LLVM_INCLUDEDIR)
+        list(APPEND CGUARD_LLVM_INCLUDE_HINTS "${CGUARD_LLVM_INCLUDEDIR}")
+    endif()
+    if(CGUARD_LLVM_LIBDIR)
+        list(APPEND CGUARD_LLVM_LIB_HINTS "${CGUARD_LLVM_LIBDIR}")
+    endif()
+endif()
+
+find_path(LIBCLANG_INCLUDE_DIR
+    NAMES clang-c/Index.h
+    HINTS ${CGUARD_LLVM_INCLUDE_HINTS}
+)
+find_library(LIBCLANG_LIBRARY
+    NAMES clang libclang
+    HINTS ${CGUARD_LLVM_LIB_HINTS}
+)
+
+if(NOT LIBCLANG_INCLUDE_DIR OR NOT LIBCLANG_LIBRARY)
+    message(FATAL_ERROR
+        "libclang not found (LIBCLANG_INCLUDE_DIR='${LIBCLANG_INCLUDE_DIR}', "
+        "LIBCLANG_LIBRARY='${LIBCLANG_LIBRARY}'). "
+        "Install libclang development headers and library.")
+endif()
+
 add_library(cguard_core STATIC
     src/cli/cli.c
+    src/frontend/frontend.c
     src/project/compile_commands.c
     src/project/project.c
 )
 target_include_directories(cguard_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_include_directories(cguard_core
+    SYSTEM PRIVATE
+        ${LIBCLANG_INCLUDE_DIR}
 )
 target_compile_definitions(cguard_core
     PUBLIC
@@ -54,6 +99,8 @@ target_compile_definitions(cguard_core
 target_link_libraries(cguard_core
     PUBLIC
         cguard_compile_options
+    PRIVATE
+        ${LIBCLANG_LIBRARY}
 )
 
 add_executable(cguard
@@ -80,4 +127,12 @@ if(BUILD_TESTING)
             CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
     )
     add_test(NAME cguard_unit_project_test COMMAND cguard_unit_project_test)
+
+    add_executable(cguard_unit_frontend_test tests/unit/test_frontend.c)
+    target_link_libraries(cguard_unit_frontend_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_unit_frontend_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
+    add_test(NAME cguard_unit_frontend_test COMMAND cguard_unit_frontend_test)
 endif()

@@ -1,0 +1,341 @@
+#include "cguard/frontend.h"
+#include "cguard/project.h"
+
+#include <clang-c/CXDiagnostic.h>
+#include <clang-c/CXErrorCode.h>
+#include <clang-c/CXFile.h>
+#include <clang-c/CXSourceLocation.h>
+#include <clang-c/CXString.h>
+#include <clang-c/Index.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct cg_visit_ctx {
+    cg_frontend_unit_t *unit;
+    size_t symbol_cap;
+    bool oom;
+} cg_visit_ctx_t;
+
+static void cg_set_error(char *err_buf, size_t err_buf_size, const char *msg) {
+    if (err_buf == NULL || err_buf_size == 0) {
+        return;
+    }
+    (void)snprintf(err_buf, err_buf_size, "%s", msg != NULL ? msg : "unknown error");
+}
+
+static char *cg_dup_cstr(const char *src) {
+    if (src == NULL) {
+        return NULL;
+    }
+    size_t len = strlen(src);
+    char *copy = malloc(len + 1);
+    if (copy == NULL) {
+        return NULL;
+    }
+    memcpy(copy, src, len + 1);
+    return copy;
+}
+
+static char *cg_take_cxstring(CXString cx_str) {
+    const char *raw = clang_getCString(cx_str);
+    char *copy = cg_dup_cstr(raw != NULL ? raw : "");
+    clang_disposeString(cx_str);
+    return copy;
+}
+
+static bool cg_extract_location(CXSourceLocation cx_loc, cg_source_loc_t *out_loc) {
+    CXFile cx_file = NULL;
+    unsigned int line = 0;
+    unsigned int column = 0;
+    unsigned int offset = 0;
+    clang_getSpellingLocation(cx_loc, &cx_file, &line, &column, &offset);
+
+    out_loc->line = line;
+    out_loc->column = column;
+    if (cx_file != NULL) {
+        out_loc->file = cg_take_cxstring(clang_getFileName(cx_file));
+        if (out_loc->file == NULL) {
+            return false;
+        }
+    } else {
+        out_loc->file = NULL;
+    }
+    return true;
+}
+
+static void cg_source_loc_free(cg_source_loc_t *loc) {
+    free(loc->file);
+    loc->file = NULL;
+    loc->line = 0;
+    loc->column = 0;
+}
+
+void cg_frontend_unit_init(cg_frontend_unit_t *unit) {
+    if (unit == NULL) {
+        return;
+    }
+    unit->file = NULL;
+    unit->symbols = NULL;
+    unit->symbol_count = 0;
+    unit->diagnostics = NULL;
+    unit->diagnostic_count = 0;
+    unit->has_errors = false;
+}
+
+void cg_frontend_unit_free(cg_frontend_unit_t *unit) {
+    if (unit == NULL) {
+        return;
+    }
+    free(unit->file);
+    for (size_t idx = 0; idx < unit->symbol_count; ++idx) {
+        free(unit->symbols[idx].name);
+        free(unit->symbols[idx].type_name);
+        cg_source_loc_free(&unit->symbols[idx].location);
+    }
+    free(unit->symbols);
+    for (size_t idx = 0; idx < unit->diagnostic_count; ++idx) {
+        free(unit->diagnostics[idx].message);
+        cg_source_loc_free(&unit->diagnostics[idx].location);
+    }
+    free(unit->diagnostics);
+    cg_frontend_unit_init(unit);
+}
+
+static bool cg_build_clang_args(const cg_translation_unit_t *trans_unit, const char ***out_args,
+                                int *out_count) {
+    *out_args = NULL;
+    *out_count = 0;
+    if (trans_unit->arguments == NULL || trans_unit->argument_count == 0) {
+        return true;
+    }
+
+    const char **filtered = (const char **)calloc(trans_unit->argument_count, sizeof(const char *));
+    if (filtered == NULL) {
+        return false;
+    }
+
+    int count = 0;
+    size_t start_idx = 0;
+    if (trans_unit->arguments[0] != NULL && trans_unit->arguments[0][0] != '-') {
+        start_idx = 1;
+    }
+
+    for (size_t idx = start_idx; idx < trans_unit->argument_count; ++idx) {
+        const char *arg = trans_unit->arguments[idx];
+        if (arg == NULL) {
+            continue;
+        }
+        if (strcmp(arg, "-c") == 0) {
+            continue;
+        }
+        if (strcmp(arg, "-o") == 0) {
+            ++idx;
+            continue;
+        }
+        if (trans_unit->file != NULL && strcmp(arg, trans_unit->file) == 0) {
+            continue;
+        }
+        filtered[count++] = arg;
+    }
+
+    *out_args = filtered;
+    *out_count = count;
+    return true;
+}
+
+static cg_diag_severity_t cg_map_severity(enum CXDiagnosticSeverity severity) {
+    switch (severity) {
+    case CXDiagnostic_Warning:
+        return CG_DIAG_WARNING;
+    case CXDiagnostic_Error:
+        return CG_DIAG_ERROR;
+    case CXDiagnostic_Fatal:
+        return CG_DIAG_FATAL;
+    case CXDiagnostic_Ignored:
+    case CXDiagnostic_Note:
+    default:
+        return CG_DIAG_NOTE;
+    }
+}
+
+static bool cg_collect_diagnostics(CXTranslationUnit cx_unit, cg_frontend_unit_t *out_unit) {
+    unsigned int num_diags = clang_getNumDiagnostics(cx_unit);
+    if (num_diags == 0) {
+        return true;
+    }
+
+    cg_diagnostic_t *items = calloc(num_diags, sizeof(cg_diagnostic_t));
+    if (items == NULL) {
+        return false;
+    }
+
+    for (unsigned int idx = 0; idx < num_diags; ++idx) {
+        CXDiagnostic diag = clang_getDiagnostic(cx_unit, idx);
+        enum CXDiagnosticSeverity raw_sev = clang_getDiagnosticSeverity(diag);
+        cg_diag_severity_t sev = cg_map_severity(raw_sev);
+        if (sev == CG_DIAG_ERROR || sev == CG_DIAG_FATAL) {
+            out_unit->has_errors = true;
+        }
+
+        items[idx].severity = sev;
+        items[idx].message = cg_take_cxstring(clang_getDiagnosticSpelling(diag));
+        bool loc_ok = cg_extract_location(clang_getDiagnosticLocation(diag), &items[idx].location);
+        clang_disposeDiagnostic(diag);
+
+        if (items[idx].message == NULL || !loc_ok) {
+            out_unit->diagnostics = items;
+            out_unit->diagnostic_count = (size_t)idx + 1U;
+            return false;
+        }
+    }
+
+    out_unit->diagnostics = items;
+    out_unit->diagnostic_count = num_diags;
+    return true;
+}
+
+static bool cg_map_cursor_kind(enum CXCursorKind cursor_kind, cg_symbol_kind_t *out_kind) {
+    switch (cursor_kind) {
+    case CXCursor_FunctionDecl:
+        *out_kind = CG_SYMBOL_FUNCTION;
+        return true;
+    case CXCursor_ParmDecl:
+        *out_kind = CG_SYMBOL_PARAMETER;
+        return true;
+    case CXCursor_VarDecl:
+        *out_kind = CG_SYMBOL_VARIABLE;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool cg_append_symbol(cg_visit_ctx_t *ctx, CXCursor cursor, cg_symbol_kind_t sym_kind) {
+    if (ctx->unit->symbol_count == ctx->symbol_cap) {
+        size_t new_cap = ctx->symbol_cap == 0 ? 16U : ctx->symbol_cap * 2U;
+        cg_ast_symbol_t *grown = realloc(ctx->unit->symbols, new_cap * sizeof(cg_ast_symbol_t));
+        if (grown == NULL) {
+            return false;
+        }
+        ctx->unit->symbols = grown;
+        ctx->symbol_cap = new_cap;
+    }
+
+    cg_ast_symbol_t sym;
+    memset(&sym, 0, sizeof(sym));
+    sym.kind = sym_kind;
+    sym.name = cg_take_cxstring(clang_getCursorSpelling(cursor));
+    CXType cx_type = clang_getCursorType(cursor);
+    sym.is_pointer = (cx_type.kind == CXType_Pointer);
+    sym.type_name = cg_take_cxstring(clang_getTypeSpelling(cx_type));
+    bool loc_ok = cg_extract_location(clang_getCursorLocation(cursor), &sym.location);
+
+    if (sym.name == NULL || sym.type_name == NULL || !loc_ok) {
+        free(sym.name);
+        free(sym.type_name);
+        cg_source_loc_free(&sym.location);
+        return false;
+    }
+
+    ctx->unit->symbols[ctx->unit->symbol_count++] = sym;
+    return true;
+}
+
+static enum CXChildVisitResult cg_ast_visitor(CXCursor cursor, CXCursor parent,
+                                              CXClientData client_data) {
+    (void)parent;
+    cg_visit_ctx_t *ctx = (cg_visit_ctx_t *)client_data;
+    if (ctx->oom) {
+        return CXChildVisit_Break;
+    }
+
+    CXSourceLocation cx_loc = clang_getCursorLocation(cursor);
+    if (!clang_Location_isFromMainFile(cx_loc)) {
+        return CXChildVisit_Continue;
+    }
+
+    cg_symbol_kind_t sym_kind = CG_SYMBOL_VARIABLE;
+    if (cg_map_cursor_kind(clang_getCursorKind(cursor), &sym_kind) &&
+        !cg_append_symbol(ctx, cursor, sym_kind)) {
+        ctx->oom = true;
+        return CXChildVisit_Break;
+    }
+
+    return CXChildVisit_Recurse;
+}
+
+bool cg_frontend_parse_unit(const cg_translation_unit_t *trans_unit, cg_frontend_unit_t *out_unit,
+                            char *err_buf, size_t err_buf_size) {
+    if (trans_unit == NULL || trans_unit->file == NULL || out_unit == NULL) {
+        cg_set_error(err_buf, err_buf_size, "invalid frontend parse arguments");
+        return false;
+    }
+
+    cg_frontend_unit_init(out_unit);
+    out_unit->file = cg_dup_cstr(trans_unit->file);
+    if (out_unit->file == NULL) {
+        cg_set_error(err_buf, err_buf_size, "out of memory");
+        return false;
+    }
+
+    const char **clang_args = NULL;
+    int clang_arg_count = 0;
+    if (!cg_build_clang_args(trans_unit, &clang_args, &clang_arg_count)) {
+        cg_frontend_unit_free(out_unit);
+        cg_set_error(err_buf, err_buf_size, "out of memory");
+        return false;
+    }
+
+    CXIndex index = clang_createIndex(0, 0);
+    if (index == NULL) {
+        free((void *)clang_args);
+        cg_frontend_unit_free(out_unit);
+        cg_set_error(err_buf, err_buf_size, "failed to create libclang index");
+        return false;
+    }
+
+    CXTranslationUnit cx_unit = NULL;
+    enum CXErrorCode parse_res =
+        clang_parseTranslationUnit2(index, trans_unit->file, clang_args, clang_arg_count, NULL, 0,
+                                    CXTranslationUnit_None, &cx_unit);
+    free((void *)clang_args);
+
+    if (parse_res != CXError_Success || cx_unit == NULL) {
+        if (cx_unit != NULL) {
+            clang_disposeTranslationUnit(cx_unit);
+        }
+        clang_disposeIndex(index);
+        cg_frontend_unit_free(out_unit);
+        cg_set_error(err_buf, err_buf_size, "libclang failed to parse translation unit");
+        return false;
+    }
+
+    if (!cg_collect_diagnostics(cx_unit, out_unit)) {
+        clang_disposeTranslationUnit(cx_unit);
+        clang_disposeIndex(index);
+        cg_frontend_unit_free(out_unit);
+        cg_set_error(err_buf, err_buf_size, "out of memory collecting diagnostics");
+        return false;
+    }
+
+    cg_visit_ctx_t visit_ctx = {
+        .unit = out_unit,
+        .symbol_cap = 0,
+        .oom = false,
+    };
+    CXCursor root_cursor = clang_getTranslationUnitCursor(cx_unit);
+    (void)clang_visitChildren(root_cursor, cg_ast_visitor, &visit_ctx);
+
+    clang_disposeTranslationUnit(cx_unit);
+    clang_disposeIndex(index);
+
+    if (visit_ctx.oom) {
+        cg_frontend_unit_free(out_unit);
+        cg_set_error(err_buf, err_buf_size, "out of memory traversing AST");
+        return false;
+    }
+
+    return true;
+}
