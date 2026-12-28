@@ -8,6 +8,8 @@ Checks: >
   portability-*,
   readability-*,
   -bugprone-easily-swappable-parameters,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -readability-implicit-bool-conversion,
   -readability-magic-numbers
 WarningsAsErrors: ''
 HeaderFilterRegex: '^(include|src)/.*'

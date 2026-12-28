@@ -1,0 +1,160 @@
+#include "cguard/cli.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "cguard/cguard.h"
+
+const char *cguard_version(void) {
+    return CGUARD_VERSION;
+}
+
+static bool cg_is_help_flag(const char *arg) {
+    return strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0;
+}
+
+static bool cg_is_version_flag(const char *arg) {
+    return strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0;
+}
+
+static bool cg_is_option(const char *arg) {
+    return arg[0] == '-' && arg[1] != '\0';
+}
+
+static cg_exit_code_t cg_cli_parse_scan(int argc, const char *const *argv, int start_index,
+                                        cg_cli_options_t *out_opts) {
+    for (int i = start_index; i < argc; i++) {
+        const char *arg = argv[i];
+        if (arg == NULL) {
+            out_opts->error_message = "null argument";
+            return CGUARD_EXIT_USAGE;
+        }
+        if (cg_is_help_flag(arg)) {
+            out_opts->action = CGUARD_CLI_ACTION_HELP;
+            out_opts->target_path = NULL;
+            return CGUARD_EXIT_OK;
+        }
+        if (cg_is_option(arg)) {
+            out_opts->error_message = "unknown option";
+            return CGUARD_EXIT_USAGE;
+        }
+        if (out_opts->target_path != NULL) {
+            out_opts->error_message = "unexpected extra argument";
+            return CGUARD_EXIT_USAGE;
+        }
+        out_opts->target_path = arg;
+    }
+
+    if (out_opts->target_path == NULL) {
+        out_opts->error_message = "missing target path";
+        return CGUARD_EXIT_USAGE;
+    }
+
+    out_opts->action = CGUARD_CLI_ACTION_SCAN;
+    return CGUARD_EXIT_OK;
+}
+
+cg_exit_code_t cg_cli_parse(int argc, const char *const *argv, cg_cli_options_t *out_opts) {
+    if (out_opts == NULL) {
+        return CGUARD_EXIT_ERROR;
+    }
+
+    out_opts->action = CGUARD_CLI_ACTION_NONE;
+    out_opts->target_path = NULL;
+    out_opts->error_message = NULL;
+
+    if (argc <= 1 || argv == NULL) {
+        out_opts->error_message = "missing command or target path";
+        return CGUARD_EXIT_USAGE;
+    }
+
+    const char *first = argv[1];
+    if (first == NULL || first[0] == '\0') {
+        out_opts->error_message = "empty argument";
+        return CGUARD_EXIT_USAGE;
+    }
+
+    if (cg_is_help_flag(first)) {
+        out_opts->action = CGUARD_CLI_ACTION_HELP;
+        return CGUARD_EXIT_OK;
+    }
+
+    if (cg_is_version_flag(first)) {
+        if (argc > 2) {
+            out_opts->error_message = "unexpected argument after --version";
+            return CGUARD_EXIT_USAGE;
+        }
+        out_opts->action = CGUARD_CLI_ACTION_VERSION;
+        return CGUARD_EXIT_OK;
+    }
+
+    if (strcmp(first, "scan") == 0) {
+        return cg_cli_parse_scan(argc, argv, 2, out_opts);
+    }
+
+    if (cg_is_option(first)) {
+        out_opts->error_message = "unknown option";
+        return CGUARD_EXIT_USAGE;
+    }
+
+    return cg_cli_parse_scan(argc, argv, 1, out_opts);
+}
+
+void cg_cli_print_help(FILE *stream, const char *program_name) {
+    if (stream == NULL) {
+        return;
+    }
+    const char *name = (program_name != NULL && program_name[0] != '\0') ? program_name : "cguard";
+    (void)fprintf(stream,
+                  "Usage:\n"
+                  "  %s [scan] <path>\n"
+                  "  %s --help | -h\n"
+                  "  %s --version | -V\n"
+                  "\n"
+                  "Options:\n"
+                  "  -h, --help     Show this help message and exit\n"
+                  "  -V, --version  Show version information and exit\n",
+                  name, name, name);
+}
+
+void cg_cli_print_version(FILE *stream) {
+    if (stream == NULL) {
+        return;
+    }
+    (void)fprintf(stream, "cguard %s\n", cguard_version());
+}
+
+cg_exit_code_t cg_cli_run(int argc, const char *const *argv, FILE *out, FILE *err) {
+    cg_cli_options_t opts;
+    cg_exit_code_t status = cg_cli_parse(argc, argv, &opts);
+    const char *program_name = (argc > 0 && argv != NULL) ? argv[0] : "cguard";
+
+    if (status != CGUARD_EXIT_OK) {
+        if (err != NULL && opts.error_message != NULL) {
+            (void)fprintf(err, "cguard: %s\n", opts.error_message);
+        }
+        if (status == CGUARD_EXIT_USAGE) {
+            cg_cli_print_help(err, program_name);
+        }
+        return status;
+    }
+
+    switch (opts.action) {
+    case CGUARD_CLI_ACTION_HELP:
+        cg_cli_print_help(out, program_name);
+        return CGUARD_EXIT_OK;
+    case CGUARD_CLI_ACTION_VERSION:
+        cg_cli_print_version(out);
+        return CGUARD_EXIT_OK;
+    case CGUARD_CLI_ACTION_SCAN:
+        if (out != NULL) {
+            (void)fprintf(out, "cguard: target '%s'\n", opts.target_path);
+        }
+        return CGUARD_EXIT_OK;
+    case CGUARD_CLI_ACTION_NONE:
+    default:
+        return CGUARD_EXIT_ERROR;
+    }
+}

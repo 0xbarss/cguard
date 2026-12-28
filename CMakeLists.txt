@@ -36,8 +36,36 @@ endif()
 
 include(CTest)
 
+add_library(cguard_core STATIC
+    src/cli/cli.c
+)
+target_include_directories(cguard_core
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_definitions(cguard_core
+    PUBLIC
+        CGUARD_VERSION="${PROJECT_VERSION}"
+)
+target_link_libraries(cguard_core
+    PUBLIC
+        cguard_compile_options
+)
+
+add_executable(cguard
+    src/main.c
+)
+target_link_libraries(cguard
+    PRIVATE
+        cguard_core
+)
+
 if(BUILD_TESTING)
     add_executable(cguard_smoke_test tests/test_smoke.c)
     target_link_libraries(cguard_smoke_test PRIVATE cguard_compile_options)
     add_test(NAME cguard_smoke_test COMMAND cguard_smoke_test)
+
+    add_executable(cguard_unit_cli_test tests/unit/test_cli.c)
+    target_link_libraries(cguard_unit_cli_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_cli_test COMMAND cguard_unit_cli_test)
 endif()
