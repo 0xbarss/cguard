@@ -78,24 +78,44 @@ static int test_cli_version_flag(cg_test_runner_t *runner) {
     return 0;
 }
 
-static int test_cli_scan_and_bare_target(cg_test_runner_t *runner) {
+static int test_cli_scan_subcommand(cg_test_runner_t *runner) {
     const char *argv_scan[] = {"cguard", "scan", "src/"};
     cg_cli_options_t opts;
     CG_TEST_ASSERT_EQ_INT(runner, CGUARD_EXIT_OK, cg_cli_parse(3, argv_scan, &opts));
     CG_TEST_ASSERT_EQ_INT(runner, CGUARD_CLI_ACTION_SCAN, opts.action);
     CG_TEST_ASSERT(runner, opts.target_path != NULL);
     CG_TEST_ASSERT_EQ_INT(runner, 0, strcmp(opts.target_path, "src/"));
+    return 0;
+}
 
+static int test_cli_bare_target(cg_test_runner_t *runner) {
+    cg_cli_options_t opts;
     const char *argv_bare[] = {"cguard", "."};
     CG_TEST_ASSERT_EQ_INT(runner, CGUARD_EXIT_OK, cg_cli_parse(2, argv_bare, &opts));
     CG_TEST_ASSERT_EQ_INT(runner, CGUARD_CLI_ACTION_SCAN, opts.action);
     CG_TEST_ASSERT(runner, opts.target_path != NULL);
     CG_TEST_ASSERT_EQ_INT(runner, 0, strcmp(opts.target_path, "."));
 
-    char out_buf[128];
-    char err_buf[128];
-    return cg_run_and_capture(runner, 3, argv_scan, CGUARD_EXIT_OK, out_buf, sizeof(out_buf),
-                              err_buf, sizeof(err_buf));
+    char out_buf[256];
+    char err_buf[256];
+    if (cg_run_and_capture(runner, 2, argv_bare, CGUARD_EXIT_OK, out_buf, sizeof(out_buf), err_buf,
+                           sizeof(err_buf)) != 0) {
+        return 1;
+    }
+    CG_TEST_ASSERT_STR_CONTAINS(runner, out_buf, "cguard: target '.'");
+    return 0;
+}
+
+static int test_cli_compile_commands_flag(cg_test_runner_t *runner) {
+    cg_cli_options_t opts;
+    const char *argv_cc[] = {
+        "cguard", "scan", "--compile-commands", "build/compile_commands.json", ".",
+    };
+    CG_TEST_ASSERT_EQ_INT(runner, CGUARD_EXIT_OK, cg_cli_parse(5, argv_cc, &opts));
+    CG_TEST_ASSERT(runner, opts.compile_commands_path != NULL);
+    CG_TEST_ASSERT_EQ_INT(runner, 0,
+                          strcmp(opts.compile_commands_path, "build/compile_commands.json"));
+    return 0;
 }
 
 static int test_cli_invalid_inputs(cg_test_runner_t *runner) {
@@ -108,6 +128,9 @@ static int test_cli_invalid_inputs(cg_test_runner_t *runner) {
 
     const char *argv_scan_missing[] = {"cguard", "scan"};
     CG_TEST_ASSERT_EQ_INT(runner, CGUARD_EXIT_USAGE, cg_cli_parse(2, argv_scan_missing, &opts));
+
+    const char *argv_cc_missing[] = {"cguard", "scan", "--compile-commands"};
+    CG_TEST_ASSERT_EQ_INT(runner, CGUARD_EXIT_USAGE, cg_cli_parse(3, argv_cc_missing, &opts));
 
     const char *argv_extra[] = {"cguard", "a", "b"};
     CG_TEST_ASSERT_EQ_INT(runner, CGUARD_EXIT_USAGE, cg_cli_parse(3, argv_extra, &opts));
@@ -130,7 +153,9 @@ int main(void) {
     cg_test_runner_t runner = {0, 0, 0};
     CG_TEST_RUN(&runner, test_cli_help_flag);
     CG_TEST_RUN(&runner, test_cli_version_flag);
-    CG_TEST_RUN(&runner, test_cli_scan_and_bare_target);
+    CG_TEST_RUN(&runner, test_cli_scan_subcommand);
+    CG_TEST_RUN(&runner, test_cli_bare_target);
+    CG_TEST_RUN(&runner, test_cli_compile_commands_flag);
     CG_TEST_RUN(&runner, test_cli_invalid_inputs);
 
     (void)fprintf(stdout, "unit_cli: %d/%d passed\n", runner.passed, runner.total);

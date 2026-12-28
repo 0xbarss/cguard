@@ -1,0 +1,18 @@
+[
+  {
+    "directory": "/tmp/proj",
+    "file": "src/z.c",
+    "arguments": ["clang", "-DTEST=1", "-Iinclude", "-c", "src/z.c"],
+    "output": "z.o"
+  },
+  {
+    "directory": "/tmp/proj",
+    "file": "/abs/a.c",
+    "command": "cc -D\"STR=hello world\" -O2 -c /abs/a.c"
+  },
+  {
+    "directory": "/tmp/proj",
+    "file": "src/skip.cpp",
+    "command": "c++ -c src/skip.cpp"
+  }
+]

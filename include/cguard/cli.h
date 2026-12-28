@@ -15,6 +15,7 @@ typedef enum cg_cli_action {
 typedef struct cg_cli_options {
     cg_cli_action_t action;
     const char *target_path;
+    const char *compile_commands_path;
     const char *error_message;
 } cg_cli_options_t;
 

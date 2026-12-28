@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "cguard/cguard.h"
+#include "cguard/project.h"
 
 const char *cguard_version(void) {
     return CGUARD_VERSION;
@@ -34,7 +35,25 @@ static cg_exit_code_t cg_cli_parse_scan(int argc, const char *const *argv, int s
         if (cg_is_help_flag(arg)) {
             out_opts->action = CGUARD_CLI_ACTION_HELP;
             out_opts->target_path = NULL;
+            out_opts->compile_commands_path = NULL;
             return CGUARD_EXIT_OK;
+        }
+        if (strcmp(arg, "--compile-commands") == 0) {
+            if (i + 1 >= argc || argv[i + 1] == NULL || argv[i + 1][0] == '\0') {
+                out_opts->error_message = "missing argument for --compile-commands";
+                return CGUARD_EXIT_USAGE;
+            }
+            out_opts->compile_commands_path = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--compile-commands=", 19) == 0) {
+            const char *val = arg + 19;
+            if (val[0] == '\0') {
+                out_opts->error_message = "missing argument for --compile-commands";
+                return CGUARD_EXIT_USAGE;
+            }
+            out_opts->compile_commands_path = val;
+            continue;
         }
         if (cg_is_option(arg)) {
             out_opts->error_message = "unknown option";
@@ -63,6 +82,7 @@ cg_exit_code_t cg_cli_parse(int argc, const char *const *argv, cg_cli_options_t 
 
     out_opts->action = CGUARD_CLI_ACTION_NONE;
     out_opts->target_path = NULL;
+    out_opts->compile_commands_path = NULL;
     out_opts->error_message = NULL;
 
     if (argc <= 1 || argv == NULL) {
@@ -109,13 +129,14 @@ void cg_cli_print_help(FILE *stream, const char *program_name) {
     const char *name = (program_name != NULL && program_name[0] != '\0') ? program_name : "cguard";
     (void)fprintf(stream,
                   "Usage:\n"
-                  "  %s [scan] <path>\n"
+                  "  %s [scan] [options] <path>\n"
                   "  %s --help | -h\n"
                   "  %s --version | -V\n"
                   "\n"
                   "Options:\n"
-                  "  -h, --help     Show this help message and exit\n"
-                  "  -V, --version  Show version information and exit\n",
+                  "  --compile-commands <path>  Path to compile_commands.json or its directory\n"
+                  "  -h, --help                 Show this help message and exit\n"
+                  "  -V, --version              Show version information and exit\n",
                   name, name, name);
 }
 
@@ -148,11 +169,23 @@ cg_exit_code_t cg_cli_run(int argc, const char *const *argv, FILE *out, FILE *er
     case CGUARD_CLI_ACTION_VERSION:
         cg_cli_print_version(out);
         return CGUARD_EXIT_OK;
-    case CGUARD_CLI_ACTION_SCAN:
-        if (out != NULL) {
-            (void)fprintf(out, "cguard: target '%s'\n", opts.target_path);
+    case CGUARD_CLI_ACTION_SCAN: {
+        cg_project_t project;
+        char discover_err[256];
+        if (!cg_project_discover(opts.target_path, opts.compile_commands_path, &project,
+                                 discover_err, sizeof(discover_err))) {
+            if (err != NULL) {
+                (void)fprintf(err, "cguard: %s\n", discover_err);
+            }
+            return CGUARD_EXIT_ERROR;
         }
+        if (out != NULL) {
+            (void)fprintf(out, "cguard: target '%s' (%zu translation unit(s))\n", opts.target_path,
+                          project.unit_count);
+        }
+        cg_project_free(&project);
         return CGUARD_EXIT_OK;
+    }
     case CGUARD_CLI_ACTION_NONE:
     default:
         return CGUARD_EXIT_ERROR;

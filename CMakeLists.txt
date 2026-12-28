@@ -38,6 +38,8 @@ include(CTest)
 
 add_library(cguard_core STATIC
     src/cli/cli.c
+    src/project/compile_commands.c
+    src/project/project.c
 )
 target_include_directories(cguard_core
     PUBLIC
@@ -46,6 +48,8 @@ target_include_directories(cguard_core
 target_compile_definitions(cguard_core
     PUBLIC
         CGUARD_VERSION="${PROJECT_VERSION}"
+    PRIVATE
+        _POSIX_C_SOURCE=200809L
 )
 target_link_libraries(cguard_core
     PUBLIC
@@ -68,4 +72,12 @@ if(BUILD_TESTING)
     add_executable(cguard_unit_cli_test tests/unit/test_cli.c)
     target_link_libraries(cguard_unit_cli_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_cli_test COMMAND cguard_unit_cli_test)
+
+    add_executable(cguard_unit_project_test tests/unit/test_project.c)
+    target_link_libraries(cguard_unit_project_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_unit_project_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
+    add_test(NAME cguard_unit_project_test COMMAND cguard_unit_project_test)
 endif()
