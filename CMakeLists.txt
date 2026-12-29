@@ -89,6 +89,7 @@ endif()
 
 add_library(cguard_core STATIC
     src/analysis/dataflow/dataflow.c
+    src/analysis/points_to/points_to.c
     src/cfg/cfg.c
     src/cfg/callgraph.c
     src/cli/cli.c
@@ -173,6 +174,10 @@ if(BUILD_TESTING)
     add_executable(cguard_unit_worklist_test tests/unit/test_worklist.c)
     target_link_libraries(cguard_unit_worklist_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_worklist_test COMMAND cguard_unit_worklist_test)
+
+    add_executable(cguard_unit_pointsto_test tests/unit/test_points_to.c)
+    target_link_libraries(cguard_unit_pointsto_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_pointsto_test COMMAND cguard_unit_pointsto_test)
 
     add_executable(cguard_unit_frontend_ir_test tests/unit/test_frontend_ir.c)
     target_link_libraries(cguard_unit_frontend_ir_test PRIVATE cguard_core)

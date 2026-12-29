@@ -15,8 +15,10 @@
  *     (indirect) call sites.
  *  2. Generic CFG traversal and a monotone-framework worklist solver
  *     (forward or backward) reusable by later dataflow analyses.
+ *  3. A flow-insensitive points-to analysis over the pointer operations of
+ *     an IR module, producing abstract memory objects and points-to sets.
  *
- * Both subsystems borrow IR and CFG nodes and own only their own storage;
+ * All subsystems borrow IR and CFG nodes and own only their own storage;
  * everything remains valid until the corresponding free function is called.
  */
 
@@ -182,5 +184,164 @@ cg_df_solution_t *cg_df_solve(const cg_cfg_t *cfg, const cg_df_analysis_t *analy
 
 /* Releases solver-owned storage; the CFG stays owned by its creator. */
 void cg_df_solution_free(cg_df_solution_t *solution);
+
+/* --- Points-to analysis --- */
+
+/*
+ * Flow-insensitive, field-insensitive points-to analysis (Andersen-style)
+ * over the IR. Every parameter and local of the module becomes a variable
+ * node; constraints are generated from pointer assignments, address-of
+ * operations, dereference loads, and stores through pointers, and a
+ * worklist fixed point grows the points-to sets until nothing changes.
+ *
+ * Memory is modeled as abstract objects: stack slots for address-taken
+ * variables, static storage for string literals, and explicit unknowns for
+ * pointer values the analysis cannot classify (call results, integer
+ * constants, CG_IR_EXPR_UNKNOWN nodes, ...). Unclassifiable values all
+ * contribute one shared CG_PT_OBJECT_UNKNOWN object per solution instead of
+ * being dropped, so may-alias queries stay conservative. Points-to sets
+ * only grow (there are no kills: `*p = NULL` contributes nothing), and
+ * because the domain is finite the fixed point is unique and repeated runs
+ * produce identical results.
+ *
+ * Field and array insensitivity: `p->f`, `p[i]`, `&s.f`, and `&a[i]` fold
+ * into the pointed-to object or the base variable's object. Function
+ * pointers are not modeled.
+ */
+
+/* Sentinel for "no node" / "no object" in constraint fields. */
+#define CG_PT_NO_INDEX ((size_t)-1)
+
+/*
+ * Kinds of abstract memory object. CG_PT_OBJECT_HEAP is reserved for the
+ * resource-modeling phase and is not produced yet.
+ */
+typedef enum cg_pt_object_kind {
+    /* Stack object of an address-taken parameter or local variable. */
+    CG_PT_OBJECT_STACK = 0,
+    /* Heap object; emitted by resource modeling in a later phase. */
+    CG_PT_OBJECT_HEAP,
+    /* Static-storage object: string literals for now, globals later. */
+    CG_PT_OBJECT_GLOBAL,
+    /* Explicit unknown target of unclassifiable pointer values. */
+    CG_PT_OBJECT_UNKNOWN,
+} cg_pt_object_kind_t;
+
+typedef enum cg_pt_node_kind {
+    /* Storage location of an IR variable (parameter or local). */
+    CG_PT_NODE_VARIABLE = 0,
+    /* Abstract memory object; see cg_pt_object_kind_t. */
+    CG_PT_NODE_OBJECT,
+} cg_pt_node_kind_t;
+
+/*
+ * A points-to node: either a variable location or an abstract memory
+ * object. `points_to` lists the object nodes the location may point to, in
+ * insertion order. Nodes borrow their variable, function, and name from the
+ * module.
+ */
+typedef struct cg_pt_node {
+    size_t index;
+    cg_pt_node_kind_t kind;
+    /* Only meaningful when kind == CG_PT_NODE_OBJECT; variable nodes carry
+     * CG_PT_OBJECT_UNKNOWN. */
+    cg_pt_object_kind_t object_kind;
+    /* Borrowed variable: the node's own variable for CG_PT_NODE_VARIABLE
+     * nodes, the subject variable of a STACK object; NULL otherwise. */
+    const cg_ir_variable_t *variable;
+    /* Borrowed function the variable belongs to; NULL when unbound. */
+    const cg_ir_function_t *function;
+    /* Borrowed diagnostic label (variable or object name). */
+    const char *name;
+    /* Points-to set: indices of CG_PT_NODE_OBJECT nodes. */
+    size_t *points_to;
+    size_t point_to_count;
+    size_t point_to_capacity;
+} cg_pt_node_t;
+
+/*
+ * Pointer constraints. `left` is the destination node for CG_PT_CONST_ASSIGN
+ * and the pointer node for CG_PT_CONST_STORE (every object in its points-to
+ * set receives the value). The value source is a node (copy its set), a
+ * fixed object, or a load (union the sets of every object in `operand`'s
+ * points-to set). Constraints whose value contributes nothing (NULL,
+ * function references) are not generated.
+ */
+typedef enum cg_pt_constraint_kind {
+    CG_PT_CONST_ASSIGN = 0,
+    CG_PT_CONST_STORE,
+} cg_pt_constraint_kind_t;
+
+typedef enum cg_pt_value_kind {
+    /* The value contributes pts(operand). */
+    CG_PT_VALUE_NODE = 0,
+    /* The value contributes the single object `object`. */
+    CG_PT_VALUE_OBJECT,
+    /* The value contributes the union of pts(o) over every o in pts(operand). */
+    CG_PT_VALUE_LOAD,
+} cg_pt_value_kind_t;
+
+typedef struct cg_pt_constraint {
+    cg_pt_constraint_kind_t kind;
+    cg_pt_value_kind_t value;
+    /* Destination node (ASSIGN) or pointer node (STORE). */
+    size_t left;
+    /* Source node for CG_PT_VALUE_NODE / CG_PT_VALUE_LOAD; else NO_INDEX. */
+    size_t operand;
+    /* Target object for CG_PT_VALUE_OBJECT; else CG_PT_NO_INDEX. */
+    size_t object;
+    /* Source-location span of the constrained operation. */
+    cg_ir_span_t site;
+} cg_pt_constraint_t;
+
+typedef struct cg_pt_solution {
+    /* Borrowed module the constraints were generated from. */
+    const cg_ir_module_t *module;
+    /* Variable nodes first (per function: params, then locals), then object
+     * nodes in creation order. */
+    cg_pt_node_t *nodes;
+    size_t node_count;
+    /* Constraints in generation order. */
+    cg_pt_constraint_t *constraints;
+    size_t constraint_count;
+    /* Always true for successfully solved instances: the lattice is finite
+     * and monotone, so the fixed point is always reached. */
+    bool converged;
+} cg_pt_solution_t;
+
+/*
+ * Builds and solves the points-to constraints of `module`.
+ *
+ * Known limitations, addressed by later phases:
+ *  - No interprocedural flow: parameters start empty and call results are
+ *    unknown objects (function summaries come in Phase 7).
+ *  - Constructs hidden in CG_IR_STMT_UNKNOWN / CG_IR_EXPR_UNKNOWN nodes are
+ *    invisible to constraint generation (library models come in Phase 8);
+ *    unknown expressions in value position still yield unknown objects.
+ *  - Stores through unresolvable pointer expressions (`*f() = v`) are
+ *    ignored, and direct field accesses on non-pointer struct variables are
+ *    not modeled (field sensitivity comes with Task-11).
+ *
+ * Returns NULL when `module` is NULL or memory allocation fails.
+ */
+cg_pt_solution_t *cg_pt_solve(const cg_ir_module_t *module);
+
+/* Releases solution-owned storage; the module stays owned by its creator. */
+void cg_pt_solution_free(cg_pt_solution_t *solution);
+
+/*
+ * Returns the variable node for `variable`, or NULL when `solution` or
+ * `variable` is NULL or the solution holds no node for the variable.
+ */
+const cg_pt_node_t *cg_pt_find_variable_node(const cg_pt_solution_t *solution,
+                                             const cg_ir_variable_t *variable);
+
+/*
+ * Conservative may-alias check: true when both variables have nodes whose
+ * points-to sets share at least one object. False for missing nodes
+ * (unknown or non-pointer variables) and disjoint sets.
+ */
+bool cg_pt_may_alias(const cg_pt_solution_t *solution, const cg_ir_variable_t *left,
+                     const cg_ir_variable_t *right);
 
 #endif /* CGUARD_ANALYSIS_H */
