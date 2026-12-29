@@ -88,7 +88,9 @@ if(NOT LIBCLANG_INCLUDE_DIR OR NOT LIBCLANG_LIBRARY)
 endif()
 
 add_library(cguard_core STATIC
+    src/analysis/dataflow/dataflow.c
     src/cfg/cfg.c
+    src/cfg/callgraph.c
     src/cli/cli.c
     src/frontend/ast.c
     src/frontend/ast_extract.c
@@ -163,6 +165,14 @@ if(BUILD_TESTING)
     add_executable(cguard_unit_cfg_test tests/unit/test_cfg.c)
     target_link_libraries(cguard_unit_cfg_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_cfg_test COMMAND cguard_unit_cfg_test)
+
+    add_executable(cguard_unit_callgraph_test tests/unit/test_callgraph.c)
+    target_link_libraries(cguard_unit_callgraph_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_callgraph_test COMMAND cguard_unit_callgraph_test)
+
+    add_executable(cguard_unit_worklist_test tests/unit/test_worklist.c)
+    target_link_libraries(cguard_unit_worklist_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_worklist_test COMMAND cguard_unit_worklist_test)
 
     add_executable(cguard_unit_frontend_ir_test tests/unit/test_frontend_ir.c)
     target_link_libraries(cguard_unit_frontend_ir_test PRIVATE cguard_core)
