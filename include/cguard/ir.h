@@ -118,6 +118,7 @@ typedef enum cg_ir_expr_kind {
     CG_IR_EXPR_BINARY,
     CG_IR_EXPR_UNARY,
     CG_IR_EXPR_CALL,
+    CG_IR_EXPR_FUNC_REF,
 } cg_ir_expr_kind_t;
 
 typedef struct cg_ir_expr {
@@ -156,6 +157,9 @@ typedef struct cg_ir_expr {
             cg_ir_expr_t **args;
             size_t arg_count;
         } call;
+        struct {
+            const char *func_name;
+        } func_ref;
     } as;
 } cg_ir_expr_t;
 
@@ -220,7 +224,7 @@ typedef struct cg_ir_stmt {
         struct {
             cg_ir_stmt_t *init;
             cg_ir_expr_t *cond;
-            cg_ir_expr_t *step;
+            cg_ir_stmt_t *step;
             cg_ir_stmt_t *body;
         } for_stmt;
         struct {
@@ -303,6 +307,14 @@ cg_ir_expr_t *cg_ir_expr_unary(cg_ir_module_t *module, cg_ir_unop_t unop, cg_ir_
                                cg_ir_span_t span);
 cg_ir_expr_t *cg_ir_expr_call(cg_ir_module_t *module, cg_ir_expr_t *callee,
                               cg_ir_expr_t *const *args, size_t arg_count, cg_ir_span_t span);
+/*
+ * Reference to a function by name. `type` may be NULL, in which case the
+ * reference is typed as unknown (e.g., calls to functions declared outside
+ * the translated module).
+ */
+cg_ir_expr_t *cg_ir_expr_func_ref(cg_ir_module_t *module, const char *name,
+                                  const cg_ir_type_t *type, cg_ir_span_t span);
+cg_ir_expr_t *cg_ir_expr_unknown(cg_ir_module_t *module, cg_ir_span_t span);
 
 /* --- Variable constructors --- */
 
@@ -325,14 +337,20 @@ cg_ir_stmt_t *cg_ir_stmt_if(cg_ir_module_t *module, cg_ir_expr_t *cond, cg_ir_st
                             cg_ir_stmt_t *else_branch, cg_ir_span_t span);
 cg_ir_stmt_t *cg_ir_stmt_while(cg_ir_module_t *module, cg_ir_expr_t *cond, cg_ir_stmt_t *body,
                                cg_ir_span_t span);
+/*
+ * The loop step is a statement (typically an assignment or expression
+ * statement) so that mutating step forms such as `++idx` and `idx += 1`
+ * translate faithfully instead of degrading to unknown nodes.
+ */
 cg_ir_stmt_t *cg_ir_stmt_for(cg_ir_module_t *module, cg_ir_stmt_t *init, cg_ir_expr_t *cond,
-                             cg_ir_expr_t *step, cg_ir_stmt_t *body, cg_ir_span_t span);
+                             cg_ir_stmt_t *step, cg_ir_stmt_t *body, cg_ir_span_t span);
 cg_ir_stmt_t *cg_ir_stmt_break(cg_ir_module_t *module, cg_ir_span_t span);
 cg_ir_stmt_t *cg_ir_stmt_continue(cg_ir_module_t *module, cg_ir_span_t span);
 cg_ir_stmt_t *cg_ir_stmt_switch(cg_ir_module_t *module, cg_ir_expr_t *cond,
                                 const cg_ir_case_t *cases, size_t case_count, cg_ir_span_t span);
 cg_ir_stmt_t *cg_ir_stmt_goto(cg_ir_module_t *module, const char *label, cg_ir_span_t span);
 cg_ir_stmt_t *cg_ir_stmt_label(cg_ir_module_t *module, const char *label, cg_ir_span_t span);
+cg_ir_stmt_t *cg_ir_stmt_unknown(cg_ir_module_t *module, cg_ir_span_t span);
 
 /* --- Function constructors --- */
 

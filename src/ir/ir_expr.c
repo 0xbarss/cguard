@@ -263,3 +263,30 @@ cg_ir_expr_t *cg_ir_expr_call(cg_ir_module_t *module, cg_ir_expr_t *callee,
     expr->as.call.arg_count = arg_count;
     return expr;
 }
+
+cg_ir_expr_t *cg_ir_expr_func_ref(cg_ir_module_t *module, const char *name,
+                                  const cg_ir_type_t *type, cg_ir_span_t span) {
+    if (name == NULL) {
+        return NULL;
+    }
+    const char *interned = cg_ir_intern(module, name);
+    if (interned == NULL) {
+        return NULL;
+    }
+    cg_ir_expr_t *expr = cg_ir_expr_new(module, CG_IR_EXPR_FUNC_REF, span);
+    if (expr == NULL) {
+        return NULL;
+    }
+    expr->type = type != NULL ? type : cg_ir_type_unknown(module);
+    expr->as.func_ref.func_name = interned;
+    return expr;
+}
+
+cg_ir_expr_t *cg_ir_expr_unknown(cg_ir_module_t *module, cg_ir_span_t span) {
+    cg_ir_expr_t *expr = cg_ir_expr_new(module, CG_IR_EXPR_UNKNOWN, span);
+    if (expr == NULL) {
+        return NULL;
+    }
+    expr->type = cg_ir_type_unknown(module);
+    return expr;
+}

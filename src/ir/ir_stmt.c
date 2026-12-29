@@ -195,7 +195,7 @@ cg_ir_stmt_t *cg_ir_stmt_while(cg_ir_module_t *module, cg_ir_expr_t *cond, cg_ir
 }
 
 cg_ir_stmt_t *cg_ir_stmt_for(cg_ir_module_t *module, cg_ir_stmt_t *init, cg_ir_expr_t *cond,
-                             cg_ir_expr_t *step, cg_ir_stmt_t *body, cg_ir_span_t span) {
+                             cg_ir_stmt_t *step, cg_ir_stmt_t *body, cg_ir_span_t span) {
     if (body == NULL) {
         return NULL;
     }
@@ -276,4 +276,8 @@ cg_ir_stmt_t *cg_ir_stmt_label(cg_ir_module_t *module, const char *label, cg_ir_
     }
     stmt->as.label_stmt.label = interned;
     return stmt;
+}
+
+cg_ir_stmt_t *cg_ir_stmt_unknown(cg_ir_module_t *module, cg_ir_span_t span) {
+    return cg_ir_stmt_new(module, CG_IR_STMT_UNKNOWN, span);
 }

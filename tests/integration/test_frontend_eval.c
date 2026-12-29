@@ -1,5 +1,6 @@
 #include "../unit/test_harness.h"
 #include "cguard/frontend.h"
+#include "cguard/ir.h"
 #include "cguard/project.h"
 
 #include <stdbool.h>
@@ -231,12 +232,89 @@ static int test_eval_compile_commands_project(cg_test_runner_t *runner) {
     return 0;
 }
 
+static cg_ir_function_t *find_eval_ir_function(cg_ir_module_t *module, const char *name) {
+    for (size_t idx = 0; idx < cg_ir_module_function_count(module); idx++) {
+        cg_ir_function_t *function = cg_ir_module_function_at(module, idx);
+        if (function != NULL && function->name != NULL && strcmp(function->name, name) == 0) {
+            return function;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * The self-referential `struct cg_node` must lower to a struct whose `next`
+ * pointer resolves to an unknown pointee instead of recursing forever.
+ */
+static int check_node_type_cycle_guard(cg_test_runner_t *runner, const cg_ir_type_t *node_type) {
+    CG_TEST_ASSERT(runner, node_type != NULL && node_type->kind == CG_IR_TYPE_POINTER);
+    CG_TEST_ASSERT(runner, node_type != NULL && node_type->child != NULL &&
+                               node_type->child->kind == CG_IR_TYPE_STRUCT);
+    CG_TEST_ASSERT(runner, node_type != NULL && node_type->child != NULL &&
+                               node_type->child->field_count == 3);
+    if (node_type == NULL || node_type->child == NULL || node_type->child->field_count != 3) {
+        return 0;
+    }
+    const cg_ir_type_t *next_type = node_type->child->fields[0].type;
+    CG_TEST_ASSERT(runner, next_type != NULL && next_type->kind == CG_IR_TYPE_POINTER);
+    CG_TEST_ASSERT(runner, next_type != NULL && next_type->child != NULL &&
+                               next_type->child->kind == CG_IR_TYPE_UNKNOWN);
+    return 0;
+}
+
+static int check_eval_complex_node_next(cg_test_runner_t *runner, cg_ir_module_t *module) {
+    cg_ir_function_t *node_next = find_eval_ir_function(module, "node_next");
+    CG_TEST_ASSERT(runner, node_next != NULL);
+    CG_TEST_ASSERT(runner, node_next != NULL && node_next->is_definition);
+    CG_TEST_ASSERT(runner, node_next != NULL && node_next->param_count == 1);
+    if (node_next == NULL || node_next->param_count != 1) {
+        return 0;
+    }
+    return check_node_type_cycle_guard(runner, node_next->params[0]->type);
+}
+
+/*
+ * Lowers eval_complex.c (typedef-wrapped pointers, a self-referential struct,
+ * an embedded union, and function-pointer parameters) end to end.
+ */
+static int test_eval_complex_lowering(cg_test_runner_t *runner) {
+    const char *args[] = {"cc", "-std=c17", "-c", "eval_complex.c"};
+
+    cg_frontend_unit_t unit;
+    cg_frontend_unit_init(&unit);
+    if (parse_fixture_with_args(runner, "eval_complex.c", args, sizeof(args) / sizeof(args[0]),
+                                &unit) != 0) {
+        cg_frontend_unit_free(&unit);
+        return 1;
+    }
+
+    cg_ir_module_t *module = cg_ir_module_new();
+    char err_buf[256] = {0};
+    bool lowered =
+        module != NULL && cg_frontend_lower_unit(&unit, module, err_buf, sizeof(err_buf));
+    CG_TEST_ASSERT(runner, lowered);
+    CG_TEST_ASSERT(runner, lowered && cg_ir_module_function_count(module) == 2);
+    if (!lowered || cg_ir_module_function_count(module) != 2) {
+        cg_ir_module_free(module);
+        cg_frontend_unit_free(&unit);
+        return 1;
+    }
+
+    int status = check_eval_complex_node_next(runner, module);
+    CG_TEST_ASSERT(runner, find_eval_ir_function(module, "eval_compare_nodes") != NULL);
+
+    cg_ir_module_free(module);
+    cg_frontend_unit_free(&unit);
+    return status;
+}
+
 int main(void) {
     cg_test_runner_t runner = {0, 0, 0};
 
     CG_TEST_RUN(&runner, test_eval_macros_enabled);
     CG_TEST_RUN(&runner, test_eval_macros_disabled);
     CG_TEST_RUN(&runner, test_eval_complex_types);
+    CG_TEST_RUN(&runner, test_eval_complex_lowering);
     CG_TEST_RUN(&runner, test_eval_compile_commands_project);
 
     (void)printf("frontend_eval integration tests: %d/%d passed\n", runner.passed, runner.total);

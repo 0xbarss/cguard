@@ -338,6 +338,38 @@ static int test_arithmetic_and_call_expressions(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, cg_ir_expr_call(module, callee, bad_args, 1, span) == NULL);
     CG_TEST_ASSERT(runner, cg_ir_expr_call(module, callee, NULL, 2, span) == NULL);
 
+    cg_ir_expr_t *func_ref = cg_ir_expr_func_ref(module, "helper", callee_type, span);
+    CG_TEST_ASSERT(runner, func_ref != NULL && func_ref->kind == CG_IR_EXPR_FUNC_REF);
+    CG_TEST_ASSERT(runner, strcmp(func_ref->as.func_ref.func_name, "helper") == 0);
+    CG_TEST_ASSERT(runner, func_ref->type == callee_type);
+    CG_TEST_ASSERT(runner, cg_ir_expr_func_ref(module, "helper", NULL, span) != NULL);
+    CG_TEST_ASSERT(runner, cg_ir_expr_func_ref(module, NULL, callee_type, span) == NULL);
+    cg_ir_expr_t *external_call =
+        cg_ir_expr_call(module, cg_ir_expr_func_ref(module, "malloc", NULL, span), args, 1, span);
+    CG_TEST_ASSERT(runner, external_call != NULL);
+    /* A call through an untyped reference has no inferable result type. */
+    CG_TEST_ASSERT(runner, external_call->type == NULL);
+
+    cg_ir_module_free(module);
+    return 0;
+}
+
+static int test_unknown_nodes(cg_test_runner_t *runner) {
+    cg_ir_module_t *module = cg_ir_module_new();
+    CG_TEST_ASSERT(runner, module != NULL);
+
+    const cg_ir_type_t *unknown_type = cg_ir_type_unknown(module);
+    cg_ir_span_t span = make_span("test_ir.c", 58, 3);
+
+    cg_ir_expr_t *unknown_expr = cg_ir_expr_unknown(module, span);
+    CG_TEST_ASSERT(runner, unknown_expr != NULL && unknown_expr->kind == CG_IR_EXPR_UNKNOWN);
+    CG_TEST_ASSERT(runner, unknown_expr->type == unknown_type);
+    CG_TEST_ASSERT(runner, unknown_expr->span.begin.line == 58);
+
+    cg_ir_stmt_t *unknown_stmt = cg_ir_stmt_unknown(module, span);
+    CG_TEST_ASSERT(runner, unknown_stmt != NULL && unknown_stmt->kind == CG_IR_STMT_UNKNOWN);
+    CG_TEST_ASSERT(runner, unknown_stmt->span.begin.line == 58);
+
     cg_ir_module_free(module);
     return 0;
 }
@@ -474,13 +506,15 @@ static int test_stmt_loops(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, while_stmt->as.while_stmt.body == body);
     CG_TEST_ASSERT(runner, cg_ir_stmt_while(module, cond, NULL, span) == NULL);
 
-    cg_ir_expr_t *step_expr = cg_ir_expr_unary(module, CG_IR_UNOP_MINUS, cond, span);
-    CG_TEST_ASSERT(runner, step_expr != NULL);
-    cg_ir_stmt_t *for_stmt = cg_ir_stmt_for(module, init, cond, step_expr, body, span);
+    cg_ir_expr_t *step_value = cg_ir_expr_unary(module, CG_IR_UNOP_MINUS, cond, span);
+    CG_TEST_ASSERT(runner, step_value != NULL);
+    cg_ir_stmt_t *step_stmt = cg_ir_stmt_expr(module, step_value, span);
+    CG_TEST_ASSERT(runner, step_stmt != NULL);
+    cg_ir_stmt_t *for_stmt = cg_ir_stmt_for(module, init, cond, step_stmt, body, span);
     CG_TEST_ASSERT(runner, for_stmt != NULL && for_stmt->kind == CG_IR_STMT_FOR);
     CG_TEST_ASSERT(runner, for_stmt->as.for_stmt.init == init);
     CG_TEST_ASSERT(runner, for_stmt->as.for_stmt.cond == cond);
-    CG_TEST_ASSERT(runner, for_stmt->as.for_stmt.step == step_expr);
+    CG_TEST_ASSERT(runner, for_stmt->as.for_stmt.step == step_stmt);
     CG_TEST_ASSERT(runner, for_stmt->as.for_stmt.body == body);
     CG_TEST_ASSERT(runner, cg_ir_stmt_for(module, NULL, NULL, NULL, NULL, span) == NULL);
 
@@ -722,6 +756,7 @@ int main(void) {
     CG_TEST_RUN(&runner, test_pointer_operation_expressions);
     CG_TEST_RUN(&runner, test_field_and_cast_expressions);
     CG_TEST_RUN(&runner, test_arithmetic_and_call_expressions);
+    CG_TEST_RUN(&runner, test_unknown_nodes);
     CG_TEST_RUN(&runner, test_stmt_empty_and_block);
     CG_TEST_RUN(&runner, test_stmt_decl_and_assign);
     CG_TEST_RUN(&runner, test_stmt_expr_and_return);
