@@ -7,9 +7,9 @@
 
 /*
  * Points-to solver tests over hand-built IR modules. The contract under test
- * is documented in cguard/analysis.h: flow-insensitive, field-insensitive
- * Andersen-style constraints over variable and object nodes, with one shared
- * UNKNOWN object for unclassifiable pointer values.
+ * is documented in cguard/analysis.h: flow-insensitive Andersen-style
+ * constraints over variable and object nodes, field-sensitive struct-field
+ * slots, and one shared UNKNOWN object for unclassifiable pointer values.
  *
  * Test bodies are flat, assert-dense sequences by design; the cognitive
  * complexity they carry comes from CG_TEST_ASSERT/CG_TEST_RUN expansions,
@@ -125,6 +125,30 @@ static bool node_points_to(const cg_pt_node_t *node, size_t object) {
         }
     }
     return false;
+}
+
+/* Finds the field-slot node for (base object, field index), or
+ * CG_PT_NO_INDEX. */
+static size_t field_node_of(const cg_pt_solution_t *solution, size_t base, size_t field_index) {
+    for (size_t idx = 0; idx < solution->node_count; idx++) {
+        const cg_pt_node_t *node = &solution->nodes[idx];
+        if (node->kind == CG_PT_NODE_OBJECT && node->object_kind == CG_PT_OBJECT_FIELD &&
+            node->field_base == base && node->field_index == field_index) {
+            return node->index;
+        }
+    }
+    return CG_PT_NO_INDEX;
+}
+
+/* Counts the field-slot nodes in the solution. */
+static size_t field_node_count(const cg_pt_solution_t *solution) {
+    size_t count = 0;
+    for (size_t idx = 0; idx < solution->node_count; idx++) {
+        if (solution->nodes[idx].object_kind == CG_PT_OBJECT_FIELD) {
+            count++;
+        }
+    }
+    return count;
 }
 
 static bool points_to_only(const cg_pt_node_t *node, size_t object) {
@@ -543,9 +567,17 @@ static int test_field_and_index_forms(cg_test_runner_t *runner) {
     const cg_pt_node_t *node_y = var_node(solution, var_y);
     CG_TEST_ASSERT(runner, object_a != CG_PT_NO_INDEX && object_b != CG_PT_NO_INDEX &&
                                object_sv != CG_PT_NO_INDEX && node_x != NULL && node_y != NULL);
+    /* The field load picks the stored value up through the field slot; the
+     * index load stays coarse (array elements fold into the base object). */
     CG_TEST_ASSERT(runner, node_points_to(node_x, object_a));
     CG_TEST_ASSERT(runner, node_points_to(node_y, object_b));
-    CG_TEST_ASSERT(runner, node_points_to(&solution->nodes[object_sv], object_a));
+    size_t field_slot = field_node_of(solution, object_sv, 0);
+    CG_TEST_ASSERT(runner, field_slot != CG_PT_NO_INDEX);
+    CG_TEST_ASSERT(runner, node_points_to(&solution->nodes[field_slot], object_a));
+    /* The whole-object slot stays empty: the store went into the field slot. */
+    CG_TEST_ASSERT(runner, solution->nodes[object_sv].point_to_count == 0);
+    const cg_pt_node_t *field_node = &solution->nodes[field_slot];
+    CG_TEST_ASSERT(runner, field_node->name != NULL && strcmp(field_node->name, "value") == 0);
 
     cg_pt_solution_free(solution);
     env_free(&env);
@@ -576,6 +608,316 @@ static int test_unresolvable_store_target(cg_test_runner_t *runner) {
     /* No constraint, but `&a` still registers a's stack object. */
     CG_TEST_ASSERT(runner, solution->constraint_count == 0);
     CG_TEST_ASSERT(runner, object_of(solution, var_a) != CG_PT_NO_INDEX);
+
+    cg_pt_solution_free(solution);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Field sensitivity --- */
+
+/* Two fields of one struct stay disjoint: the precision field sensitivity
+ * adds over the coarse Task-10 folding. */
+static int test_field_sensitivity_distinct_fields(cg_test_runner_t *runner) {
+    pt_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_field_t fields[2];
+    memset(fields, 0, sizeof(fields));
+    fields[0].name = "f";
+    fields[0].type = env.ptr_type;
+    fields[1].name = "g";
+    fields[1].type = env.ptr_type;
+    const cg_ir_type_t *struct_type =
+        cg_ir_type_composite(env.module, CG_IR_TYPE_STRUCT, fields, 2);
+    const cg_ir_type_t *struct_ptr =
+        struct_type != NULL ? cg_ir_type_pointer(env.module, struct_type) : NULL;
+    CG_TEST_ASSERT(runner, struct_type != NULL && struct_ptr != NULL);
+
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_s = add_local(&env, func, "s", struct_type, 2);
+    cg_ir_variable_t *var_p = add_local(&env, func, "p", struct_ptr, 2);
+    cg_ir_variable_t *var_a = add_local(&env, func, "a", env.int_type, 2);
+    cg_ir_variable_t *var_b = add_local(&env, func, "b", env.int_type, 2);
+    cg_ir_variable_t *var_x = add_local(&env, func, "x", env.ptr_type, 2);
+    cg_ir_variable_t *var_y = add_local(&env, func, "y", env.ptr_type, 2);
+    CG_TEST_ASSERT(runner, func != NULL && var_s != NULL && var_p != NULL && var_a != NULL &&
+                               var_b != NULL && var_x != NULL && var_y != NULL);
+
+    /* p = &s; p->f = &a; p->g = &b; x = p->f; y = p->g; */
+    cg_ir_expr_t *p_deref = cg_ir_expr_deref(env.module, var_ref(&env, var_p, 3), span_on_line(3));
+    cg_ir_stmt_t *stmt_one =
+        assign(&env, var_ref(&env, var_p, 3), addr_of(&env, var_ref(&env, var_s, 3), 3), 3);
+    cg_ir_stmt_t *stmt_two =
+        p_deref != NULL ? assign(&env, cg_ir_expr_field(env.module, p_deref, 0, span_on_line(4)),
+                                 addr_of(&env, var_ref(&env, var_a, 4), 4), 4)
+                        : NULL;
+    cg_ir_expr_t *p_deref_g =
+        cg_ir_expr_deref(env.module, var_ref(&env, var_p, 5), span_on_line(5));
+    cg_ir_stmt_t *stmt_three =
+        p_deref_g != NULL
+            ? assign(&env, cg_ir_expr_field(env.module, p_deref_g, 1, span_on_line(5)),
+                     addr_of(&env, var_ref(&env, var_b, 5), 5), 5)
+            : NULL;
+    cg_ir_expr_t *p_deref_x =
+        cg_ir_expr_deref(env.module, var_ref(&env, var_p, 6), span_on_line(6));
+    cg_ir_stmt_t *stmt_four =
+        p_deref_x != NULL ? assign(&env, var_ref(&env, var_x, 6),
+                                   cg_ir_expr_field(env.module, p_deref_x, 0, span_on_line(6)), 6)
+                          : NULL;
+    cg_ir_expr_t *p_deref_y =
+        cg_ir_expr_deref(env.module, var_ref(&env, var_p, 7), span_on_line(7));
+    cg_ir_stmt_t *stmt_five =
+        p_deref_y != NULL ? assign(&env, var_ref(&env, var_y, 7),
+                                   cg_ir_expr_field(env.module, p_deref_y, 1, span_on_line(7)), 7)
+                          : NULL;
+    CG_TEST_ASSERT(runner, stmt_one != NULL && stmt_two != NULL && stmt_three != NULL &&
+                               stmt_four != NULL && stmt_five != NULL);
+    cg_ir_stmt_t *body[5] = {stmt_one, stmt_two, stmt_three, stmt_four, stmt_five};
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 5, 3)));
+
+    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    CG_TEST_ASSERT(runner, solution != NULL);
+    size_t object_s = object_of(solution, var_s);
+    size_t object_a = object_of(solution, var_a);
+    size_t object_b = object_of(solution, var_b);
+    size_t slot_f = field_node_of(solution, object_s, 0);
+    size_t slot_g = field_node_of(solution, object_s, 1);
+    const cg_pt_node_t *node_x = var_node(solution, var_x);
+    const cg_pt_node_t *node_y = var_node(solution, var_y);
+    CG_TEST_ASSERT(runner, object_s != CG_PT_NO_INDEX && object_a != CG_PT_NO_INDEX &&
+                               object_b != CG_PT_NO_INDEX && slot_f != CG_PT_NO_INDEX &&
+                               slot_g != CG_PT_NO_INDEX && node_x != NULL && node_y != NULL);
+    /* Each field slot holds exactly its own store; the loads read them back. */
+    CG_TEST_ASSERT(runner, points_to_only(&solution->nodes[slot_f], object_a));
+    CG_TEST_ASSERT(runner, points_to_only(&solution->nodes[slot_g], object_b));
+    CG_TEST_ASSERT(runner, points_to_only(node_x, object_a));
+    CG_TEST_ASSERT(runner, points_to_only(node_y, object_b));
+    /* Distinct fields: no alias between the loads (coarse folding would
+     * report may-alias here). */
+    CG_TEST_ASSERT(runner, !cg_pt_may_alias(solution, var_x, var_y));
+
+    cg_pt_solution_free(solution);
+    env_free(&env);
+    return 0;
+}
+
+/* Direct struct-variable fields (`s.f`) use the variable's stack object as
+ * the fixed field base. */
+static int test_direct_struct_field(cg_test_runner_t *runner) {
+    pt_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_field_t fields[1];
+    memset(fields, 0, sizeof(fields));
+    fields[0].name = "f";
+    fields[0].type = env.ptr_type;
+    const cg_ir_type_t *struct_type =
+        cg_ir_type_composite(env.module, CG_IR_TYPE_STRUCT, fields, 1);
+    CG_TEST_ASSERT(runner, struct_type != NULL);
+
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_s = add_local(&env, func, "s", struct_type, 2);
+    cg_ir_variable_t *var_a = add_local(&env, func, "a", env.int_type, 2);
+    cg_ir_variable_t *var_x = add_local(&env, func, "x", env.ptr_type, 2);
+    CG_TEST_ASSERT(runner, func != NULL && var_s != NULL && var_a != NULL && var_x != NULL);
+
+    /* s.f = &a; x = s.f;  (the IR field node sits on the variable ref) */
+    cg_ir_stmt_t *stmt_one =
+        assign(&env, cg_ir_expr_field(env.module, var_ref(&env, var_s, 3), 0, span_on_line(3)),
+               addr_of(&env, var_ref(&env, var_a, 3), 3), 3);
+    cg_ir_stmt_t *stmt_two =
+        assign(&env, var_ref(&env, var_x, 4),
+               cg_ir_expr_field(env.module, var_ref(&env, var_s, 4), 0, span_on_line(4)), 4);
+    CG_TEST_ASSERT(runner, stmt_one != NULL && stmt_two != NULL);
+    cg_ir_stmt_t *body[2] = {stmt_one, stmt_two};
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
+
+    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    CG_TEST_ASSERT(runner, solution != NULL);
+    size_t object_s = object_of(solution, var_s);
+    size_t object_a = object_of(solution, var_a);
+    size_t slot = field_node_of(solution, object_s, 0);
+    const cg_pt_node_t *node_x = var_node(solution, var_x);
+    CG_TEST_ASSERT(runner, object_s != CG_PT_NO_INDEX && object_a != CG_PT_NO_INDEX &&
+                               slot != CG_PT_NO_INDEX && node_x != NULL);
+    CG_TEST_ASSERT(runner, points_to_only(&solution->nodes[slot], object_a));
+    CG_TEST_ASSERT(runner, points_to_only(node_x, object_a));
+    /* The fixed base is s's stack object; the slot borrows the field name. */
+    const cg_pt_node_t *slot_node = &solution->nodes[slot];
+    CG_TEST_ASSERT(runner, slot_node->field_base == object_s && slot_node->field_index == 0 &&
+                               slot_node->name != NULL && strcmp(slot_node->name, "f") == 0);
+
+    cg_pt_solution_free(solution);
+    env_free(&env);
+    return 0;
+}
+
+/* `q = &s.f` yields the field slot; storing through q writes the slot and
+ * loading `s.f` reads it back. */
+static int test_field_address_of(cg_test_runner_t *runner) {
+    pt_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_field_t fields[1];
+    memset(fields, 0, sizeof(fields));
+    fields[0].name = "f";
+    fields[0].type = env.ptr_type;
+    const cg_ir_type_t *struct_type =
+        cg_ir_type_composite(env.module, CG_IR_TYPE_STRUCT, fields, 1);
+    CG_TEST_ASSERT(runner, struct_type != NULL);
+
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_s = add_local(&env, func, "s", struct_type, 2);
+    cg_ir_variable_t *var_a = add_local(&env, func, "a", env.int_type, 2);
+    cg_ir_variable_t *var_q = add_local(&env, func, "q", env.ptr_type, 2);
+    cg_ir_variable_t *var_x = add_local(&env, func, "x", env.ptr_type, 2);
+    CG_TEST_ASSERT(runner, func != NULL && var_s != NULL && var_a != NULL && var_q != NULL &&
+                               var_x != NULL);
+
+    /* q = &s.f; *q = &a; x = s.f; */
+    cg_ir_stmt_t *stmt_one = assign(
+        &env, var_ref(&env, var_q, 3),
+        addr_of(&env, cg_ir_expr_field(env.module, var_ref(&env, var_s, 3), 0, span_on_line(3)), 3),
+        3);
+    cg_ir_stmt_t *stmt_two =
+        assign(&env, cg_ir_expr_deref(env.module, var_ref(&env, var_q, 4), span_on_line(4)),
+               addr_of(&env, var_ref(&env, var_a, 4), 4), 4);
+    cg_ir_stmt_t *stmt_three =
+        assign(&env, var_ref(&env, var_x, 5),
+               cg_ir_expr_field(env.module, var_ref(&env, var_s, 5), 0, span_on_line(5)), 5);
+    CG_TEST_ASSERT(runner, stmt_one != NULL && stmt_two != NULL && stmt_three != NULL);
+    cg_ir_stmt_t *body[3] = {stmt_one, stmt_two, stmt_three};
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 3)));
+
+    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    CG_TEST_ASSERT(runner, solution != NULL);
+    size_t object_s = object_of(solution, var_s);
+    size_t object_a = object_of(solution, var_a);
+    size_t slot = field_node_of(solution, object_s, 0);
+    const cg_pt_node_t *node_q = var_node(solution, var_q);
+    const cg_pt_node_t *node_x = var_node(solution, var_x);
+    CG_TEST_ASSERT(runner, object_s != CG_PT_NO_INDEX && object_a != CG_PT_NO_INDEX &&
+                               slot != CG_PT_NO_INDEX && node_q != NULL && node_x != NULL);
+    /* q points at the slot itself; the store through q fills it; the load
+     * reads it back. */
+    CG_TEST_ASSERT(runner, points_to_only(node_q, slot));
+    CG_TEST_ASSERT(runner, points_to_only(&solution->nodes[slot], object_a));
+    CG_TEST_ASSERT(runner, points_to_only(node_x, object_a));
+
+    cg_pt_solution_free(solution);
+    env_free(&env);
+    return 0;
+}
+
+/* Nested field paths (`p->in.f`) fold coarsely into the base object: no
+ * field slots are created for them. */
+static int test_nested_field_coarse_fallback(cg_test_runner_t *runner) {
+    pt_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_field_t inner_fields[1];
+    memset(inner_fields, 0, sizeof(inner_fields));
+    inner_fields[0].name = "f";
+    inner_fields[0].type = env.ptr_type;
+    const cg_ir_type_t *inner_type =
+        cg_ir_type_composite(env.module, CG_IR_TYPE_STRUCT, inner_fields, 1);
+    cg_ir_field_t outer_fields[1];
+    memset(outer_fields, 0, sizeof(outer_fields));
+    outer_fields[0].name = "in";
+    outer_fields[0].type = inner_type;
+    const cg_ir_type_t *outer_type =
+        inner_type != NULL ? cg_ir_type_composite(env.module, CG_IR_TYPE_STRUCT, outer_fields, 1)
+                           : NULL;
+    const cg_ir_type_t *outer_ptr =
+        outer_type != NULL ? cg_ir_type_pointer(env.module, outer_type) : NULL;
+    CG_TEST_ASSERT(runner, inner_type != NULL && outer_type != NULL && outer_ptr != NULL);
+
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_o = add_local(&env, func, "o", outer_type, 2);
+    cg_ir_variable_t *var_p = add_local(&env, func, "p", outer_ptr, 2);
+    cg_ir_variable_t *var_a = add_local(&env, func, "a", env.int_type, 2);
+    CG_TEST_ASSERT(runner, func != NULL && var_o != NULL && var_p != NULL && var_a != NULL);
+
+    /* p = &o; p->in.f = &a;  (a truly nested field path: the outer field's
+     * base is itself a field access, which folds coarsely) */
+    cg_ir_stmt_t *stmt_one =
+        assign(&env, var_ref(&env, var_p, 3), addr_of(&env, var_ref(&env, var_o, 3), 3), 3);
+    cg_ir_expr_t *p_deref = cg_ir_expr_deref(env.module, var_ref(&env, var_p, 4), span_on_line(4));
+    cg_ir_expr_t *in_field =
+        p_deref != NULL ? cg_ir_expr_field(env.module, p_deref, 0, span_on_line(4)) : NULL;
+    cg_ir_expr_t *nested =
+        in_field != NULL ? cg_ir_expr_field(env.module, in_field, 0, span_on_line(4)) : NULL;
+    cg_ir_stmt_t *stmt_two =
+        nested != NULL ? assign(&env, nested, addr_of(&env, var_ref(&env, var_a, 4), 4), 4) : NULL;
+    CG_TEST_ASSERT(runner, stmt_one != NULL && stmt_two != NULL);
+    cg_ir_stmt_t *body[2] = {stmt_one, stmt_two};
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
+
+    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    CG_TEST_ASSERT(runner, solution != NULL);
+    size_t object_o = object_of(solution, var_o);
+    size_t object_a = object_of(solution, var_a);
+    CG_TEST_ASSERT(runner, object_o != CG_PT_NO_INDEX && object_a != CG_PT_NO_INDEX);
+    /* The coarse store lands in the whole-object slot; no field slots exist. */
+    CG_TEST_ASSERT(runner, node_points_to(&solution->nodes[object_o], object_a));
+    CG_TEST_ASSERT(runner, field_node_count(solution) == 0);
+
+    cg_pt_solution_free(solution);
+    env_free(&env);
+    return 0;
+}
+
+/* Field operations on a call-result pointer use the shared unknown object
+ * as the field base. */
+static int test_field_on_unknown_object(cg_test_runner_t *runner) {
+    pt_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_field_t fields[1];
+    memset(fields, 0, sizeof(fields));
+    fields[0].name = "f";
+    fields[0].type = env.ptr_type;
+    const cg_ir_type_t *struct_type =
+        cg_ir_type_composite(env.module, CG_IR_TYPE_STRUCT, fields, 1);
+    const cg_ir_type_t *struct_ptr =
+        struct_type != NULL ? cg_ir_type_pointer(env.module, struct_type) : NULL;
+    CG_TEST_ASSERT(runner, struct_type != NULL && struct_ptr != NULL);
+
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_q = add_local(&env, func, "q", struct_ptr, 2);
+    cg_ir_variable_t *var_a = add_local(&env, func, "a", env.int_type, 2);
+    cg_ir_variable_t *var_x = add_local(&env, func, "x", env.ptr_type, 2);
+    CG_TEST_ASSERT(runner, func != NULL && var_q != NULL && var_a != NULL && var_x != NULL);
+
+    /* q = helper(); q->f = &a; x = q->f; */
+    cg_ir_expr_t *call = cg_ir_expr_call(
+        env.module, cg_ir_expr_func_ref(env.module, "helper", NULL, span_on_line(3)), NULL, 0,
+        span_on_line(3));
+    cg_ir_stmt_t *stmt_one = call != NULL ? assign(&env, var_ref(&env, var_q, 3), call, 3) : NULL;
+    cg_ir_expr_t *q_deref = cg_ir_expr_deref(env.module, var_ref(&env, var_q, 4), span_on_line(4));
+    cg_ir_stmt_t *stmt_two =
+        q_deref != NULL ? assign(&env, cg_ir_expr_field(env.module, q_deref, 0, span_on_line(4)),
+                                 addr_of(&env, var_ref(&env, var_a, 4), 4), 4)
+                        : NULL;
+    cg_ir_expr_t *q_deref_x =
+        cg_ir_expr_deref(env.module, var_ref(&env, var_q, 5), span_on_line(5));
+    cg_ir_stmt_t *stmt_three =
+        q_deref_x != NULL ? assign(&env, var_ref(&env, var_x, 5),
+                                   cg_ir_expr_field(env.module, q_deref_x, 0, span_on_line(5)), 5)
+                          : NULL;
+    CG_TEST_ASSERT(runner, stmt_one != NULL && stmt_two != NULL && stmt_three != NULL);
+    cg_ir_stmt_t *body[3] = {stmt_one, stmt_two, stmt_three};
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 3)));
+
+    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    CG_TEST_ASSERT(runner, solution != NULL);
+    const cg_pt_node_t *node_q = var_node(solution, var_q);
+    CG_TEST_ASSERT(runner, node_q != NULL && node_q->point_to_count == 1);
+    size_t unknown = node_q->points_to[0];
+    size_t slot = field_node_of(solution, unknown, 0);
+    size_t object_a = object_of(solution, var_a);
+    const cg_pt_node_t *node_x = var_node(solution, var_x);
+    CG_TEST_ASSERT(runner, solution->nodes[unknown].object_kind == CG_PT_OBJECT_UNKNOWN &&
+                               slot != CG_PT_NO_INDEX && object_a != CG_PT_NO_INDEX &&
+                               node_x != NULL);
+    CG_TEST_ASSERT(runner, points_to_only(&solution->nodes[slot], object_a));
+    CG_TEST_ASSERT(runner, points_to_only(node_x, object_a));
 
     cg_pt_solution_free(solution);
     env_free(&env);
@@ -699,7 +1041,8 @@ static bool build_sample_module(cg_ir_module_t **out_module) {
 
 static bool node_matches(const cg_pt_node_t *left, const cg_pt_node_t *right, bool same_module) {
     if (left->kind != right->kind || left->object_kind != right->object_kind ||
-        left->point_to_count != right->point_to_count) {
+        left->point_to_count != right->point_to_count || left->field_base != right->field_base ||
+        left->field_index != right->field_index) {
         return false;
     }
     for (size_t idx = 0; idx < left->point_to_count; idx++) {
@@ -739,6 +1082,8 @@ static bool solutions_match(const cg_pt_solution_t *left, const cg_pt_solution_t
         const cg_pt_constraint_t *two = &right->constraints[idx];
         if (one->kind != two->kind || one->value != two->value || one->left != two->left ||
             one->operand != two->operand || one->object != two->object ||
+            one->field_index != two->field_index ||
+            one->value_field_index != two->value_field_index ||
             one->site.begin.line != two->site.begin.line) {
             return false;
         }
@@ -789,6 +1134,11 @@ int main(void) {
     CG_TEST_RUN(&runner, test_cast_and_pointer_arithmetic);
     CG_TEST_RUN(&runner, test_field_and_index_forms);
     CG_TEST_RUN(&runner, test_unresolvable_store_target);
+    CG_TEST_RUN(&runner, test_field_sensitivity_distinct_fields);
+    CG_TEST_RUN(&runner, test_direct_struct_field);
+    CG_TEST_RUN(&runner, test_field_address_of);
+    CG_TEST_RUN(&runner, test_nested_field_coarse_fallback);
+    CG_TEST_RUN(&runner, test_field_on_unknown_object);
     CG_TEST_RUN(&runner, test_determinism);
 
     (void)fprintf(stdout, "unit_pointsto: %d/%d passed\n", runner.passed, runner.total);

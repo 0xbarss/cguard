@@ -88,8 +88,11 @@ if(NOT LIBCLANG_INCLUDE_DIR OR NOT LIBCLANG_LIBRARY)
 endif()
 
 add_library(cguard_core STATIC
+    src/analysis/alias/alias.c
     src/analysis/dataflow/dataflow.c
     src/analysis/points_to/points_to.c
+    src/analysis/points_to/points_to_build.c
+    src/analysis/points_to/points_to_flow.c
     src/cfg/cfg.c
     src/cfg/callgraph.c
     src/cli/cli.c
@@ -178,6 +181,21 @@ if(BUILD_TESTING)
     add_executable(cguard_unit_pointsto_test tests/unit/test_points_to.c)
     target_link_libraries(cguard_unit_pointsto_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_pointsto_test COMMAND cguard_unit_pointsto_test)
+
+    add_executable(cguard_unit_pointsto_flow_test tests/unit/test_points_to_flow.c)
+    target_link_libraries(cguard_unit_pointsto_flow_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_pointsto_flow_test COMMAND cguard_unit_pointsto_flow_test)
+
+    add_executable(cguard_unit_alias_test tests/unit/test_alias.c)
+    target_link_libraries(cguard_unit_alias_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_alias_test COMMAND cguard_unit_alias_test)
+
+    add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
+    target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)
+    target_include_directories(cguard_bench_alias_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    target_compile_definitions(cguard_bench_alias_test PRIVATE _POSIX_C_SOURCE=200809L)
+    add_test(NAME cguard_bench_alias_test COMMAND cguard_bench_alias_test)
 
     add_executable(cguard_unit_frontend_ir_test tests/unit/test_frontend_ir.c)
     target_link_libraries(cguard_unit_frontend_ir_test PRIVATE cguard_core)

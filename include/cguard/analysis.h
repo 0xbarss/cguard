@@ -15,8 +15,12 @@
  *     (indirect) call sites.
  *  2. Generic CFG traversal and a monotone-framework worklist solver
  *     (forward or backward) reusable by later dataflow analyses.
- *  3. A flow-insensitive points-to analysis over the pointer operations of
- *     an IR module, producing abstract memory objects and points-to sets.
+ *  3. A points-to analysis over the pointer operations of an IR module,
+ *     producing abstract memory objects (including struct-field slots) and
+ *     points-to sets — flow-insensitive (cg_pt_solve) and flow-sensitive
+ *     over per-function CFGs (cg_pt_solve_flow).
+ *  4. Alias queries (must-alias / may-alias / no-alias / unknown) over
+ *     points-to solutions, at any point or at a CFG block boundary.
  *
  * All subsystems borrow IR and CFG nodes and own only their own storage;
  * everything remains valid until the corresponding free function is called.
@@ -188,25 +192,29 @@ void cg_df_solution_free(cg_df_solution_t *solution);
 /* --- Points-to analysis --- */
 
 /*
- * Flow-insensitive, field-insensitive points-to analysis (Andersen-style)
- * over the IR. Every parameter and local of the module becomes a variable
- * node; constraints are generated from pointer assignments, address-of
- * operations, dereference loads, and stores through pointers, and a
- * worklist fixed point grows the points-to sets until nothing changes.
+ * Points-to analysis (Andersen-style) over the IR. Every parameter and local
+ * of the module becomes a variable node; constraints are generated from
+ * pointer assignments, address-of operations, dereference loads, field
+ * accesses, and stores through pointers, and a worklist fixed point grows
+ * the points-to sets until nothing changes.
  *
  * Memory is modeled as abstract objects: stack slots for address-taken
- * variables, static storage for string literals, and explicit unknowns for
- * pointer values the analysis cannot classify (call results, integer
- * constants, CG_IR_EXPR_UNKNOWN nodes, ...). Unclassifiable values all
- * contribute one shared CG_PT_OBJECT_UNKNOWN object per solution instead of
- * being dropped, so may-alias queries stay conservative. Points-to sets
- * only grow (there are no kills: `*p = NULL` contributes nothing), and
- * because the domain is finite the fixed point is unique and repeated runs
- * produce identical results.
+ * variables, static storage for string literals, struct-field slots, and
+ * explicit unknowns for pointer values the analysis cannot classify (call
+ * results, integer constants, CG_IR_EXPR_UNKNOWN nodes, ...). Unclassifiable
+ * values all contribute one shared CG_PT_OBJECT_UNKNOWN object per solution
+ * instead of being dropped, so may-alias queries stay conservative.
  *
- * Field and array insensitivity: `p->f`, `p[i]`, `&s.f`, and `&a[i]` fold
- * into the pointed-to object or the base variable's object. Function
- * pointers are not modeled.
+ * cg_pt_solve is flow-insensitive: points-to sets only grow (there are no
+ * kills: `*p = NULL` contributes nothing), and because the domain is finite
+ * the fixed point is unique and repeated runs produce identical results.
+ *
+ * Field sensitivity: `p->f`, `s.f`, `&p->f`, `&s.f`, `p->f = v`, and
+ * `s.f = v` model the field slot of the pointed-to or direct struct object,
+ * so pointers to different fields of the same object stay disjoint. Nested
+ * field paths (`p->a.b`), array elements (`p[i]`, `&a[i]`), and field
+ * accesses through a value that is itself a field slot fold coarsely into
+ * the base object. Function pointers are not modeled.
  */
 
 /* Sentinel for "no node" / "no object" in constraint fields. */
@@ -225,6 +233,9 @@ typedef enum cg_pt_object_kind {
     CG_PT_OBJECT_GLOBAL,
     /* Explicit unknown target of unclassifiable pointer values. */
     CG_PT_OBJECT_UNKNOWN,
+    /* Field slot of a struct/union object: holds the pointer value stored
+     * into one field. `field_base`/`field_index` identify the slot. */
+    CG_PT_OBJECT_FIELD,
 } cg_pt_object_kind_t;
 
 typedef enum cg_pt_node_kind {
@@ -251,8 +262,14 @@ typedef struct cg_pt_node {
     const cg_ir_variable_t *variable;
     /* Borrowed function the variable belongs to; NULL when unbound. */
     const cg_ir_function_t *function;
-    /* Borrowed diagnostic label (variable or object name). */
+    /* Borrowed diagnostic label (variable or object name). Field objects
+     * borrow the field name from the base type when available, else NULL. */
     const char *name;
+    /* Only meaningful when object_kind == CG_PT_OBJECT_FIELD: the object
+     * node holding the field, and the field's index within its type. Both
+     * are CG_PT_NO_INDEX otherwise. */
+    size_t field_base;
+    size_t field_index;
     /* Points-to set: indices of CG_PT_NODE_OBJECT nodes. */
     size_t *points_to;
     size_t point_to_count;
@@ -260,16 +277,25 @@ typedef struct cg_pt_node {
 } cg_pt_node_t;
 
 /*
- * Pointer constraints. `left` is the destination node for CG_PT_CONST_ASSIGN
- * and the pointer node for CG_PT_CONST_STORE (every object in its points-to
- * set receives the value). The value source is a node (copy its set), a
- * fixed object, or a load (union the sets of every object in `operand`'s
- * points-to set). Constraints whose value contributes nothing (NULL,
- * function references) are not generated.
+ * Pointer constraints. `left` is the destination node for CG_PT_CONST_ASSIGN,
+ * the pointer node for CG_PT_CONST_STORE (every object in its points-to set
+ * receives the value), and the base for CG_PT_CONST_STORE_FIELD (the value
+ * lands in the field slot `field_index` of every base). Field-operation
+ * bases are chosen by node kind: an object node is a single fixed base
+ * (`s.f = v` stores into the slot of s's object), a variable node contributes
+ * its points-to set (`p->f = v` stores into the slot of every pointed-to
+ * object). The value source is a node (copy its set), a fixed object, a load
+ * (union the sets of every object in `operand`'s points-to set), a field
+ * load (union the field slots of the bases, same node-kind rule), or a field
+ * address (the field-slot nodes of the bases). A field load/address value
+ * inside a STORE_FIELD carries its own field in `value_field_index` (the
+ * stored field stays in `field_index`). Constraints whose value contributes
+ * nothing (NULL, function references) are not generated.
  */
 typedef enum cg_pt_constraint_kind {
     CG_PT_CONST_ASSIGN = 0,
     CG_PT_CONST_STORE,
+    CG_PT_CONST_STORE_FIELD,
 } cg_pt_constraint_kind_t;
 
 typedef enum cg_pt_value_kind {
@@ -279,17 +305,33 @@ typedef enum cg_pt_value_kind {
     CG_PT_VALUE_OBJECT,
     /* The value contributes the union of pts(o) over every o in pts(operand). */
     CG_PT_VALUE_LOAD,
+    /* The value contributes the union of pts(slot(b, field_index)) over
+     * every base b: `operand` itself when it is an object node, else the
+     * objects in pts(operand). */
+    CG_PT_VALUE_FIELD_LOAD,
+    /* The value contributes the slot nodes themselves: slot(b, field_index)
+     * for every base b, same node-kind rule as CG_PT_VALUE_FIELD_LOAD. */
+    CG_PT_VALUE_FIELD_ADDR,
 } cg_pt_value_kind_t;
 
 typedef struct cg_pt_constraint {
     cg_pt_constraint_kind_t kind;
     cg_pt_value_kind_t value;
-    /* Destination node (ASSIGN) or pointer node (STORE). */
+    /* Destination node (ASSIGN) or pointer node (STORE / STORE_FIELD). */
     size_t left;
-    /* Source node for CG_PT_VALUE_NODE / CG_PT_VALUE_LOAD; else NO_INDEX. */
+    /* Source node for CG_PT_VALUE_NODE / CG_PT_VALUE_LOAD and for the bases
+     * of field operations; else CG_PT_NO_INDEX. */
     size_t operand;
     /* Target object for CG_PT_VALUE_OBJECT; else CG_PT_NO_INDEX. */
     size_t object;
+    /* Field index of the constraint's primary field operation: the stored
+     * field for CG_PT_CONST_STORE_FIELD, the field for FIELD_LOAD /
+     * FIELD_ADDR values in CG_PT_CONST_ASSIGN. CG_PT_NO_INDEX otherwise. */
+    size_t field_index;
+    /* Field index of a FIELD_LOAD / FIELD_ADDR value inside a
+     * CG_PT_CONST_STORE_FIELD (`p->f = q->g` stores q->g into f);
+     * CG_PT_NO_INDEX otherwise. */
+    size_t value_field_index;
     /* Source-location span of the constrained operation. */
     cg_ir_span_t site;
 } cg_pt_constraint_t;
@@ -319,8 +361,9 @@ typedef struct cg_pt_solution {
  *    invisible to constraint generation (library models come in Phase 8);
  *    unknown expressions in value position still yield unknown objects.
  *  - Stores through unresolvable pointer expressions (`*f() = v`) are
- *    ignored, and direct field accesses on non-pointer struct variables are
- *    not modeled (field sensitivity comes with Task-11).
+ *    ignored.
+ *  - Uninitialized/indeterminate pointer values start empty rather than
+ *    unknown (same boundary as parameters above).
  *
  * Returns NULL when `module` is NULL or memory allocation fails.
  */
@@ -343,5 +386,139 @@ const cg_pt_node_t *cg_pt_find_variable_node(const cg_pt_solution_t *solution,
  */
 bool cg_pt_may_alias(const cg_pt_solution_t *solution, const cg_ir_variable_t *left,
                      const cg_ir_variable_t *right);
+
+/* --- Flow-sensitive points-to --- */
+
+/*
+ * A points-to set: a growable array of object node indices in insertion
+ * order. Sets belong to a flow state; the solution owns them.
+ */
+typedef struct cg_pt_set {
+    size_t *items;
+    size_t count;
+    size_t capacity;
+} cg_pt_set_t;
+
+/*
+ * Flow-sensitive points-to analysis over per-function CFGs.
+ *
+ * Each block's OUT state applies its statements' constraints in order with
+ * assignment-kill semantics (`p = v` replaces pts(p) instead of growing
+ * it), block entry merges its predecessors' OUT states (union), and a block
+ * worklist iterates to a least fixed point. Reassignments on different
+ * paths stay separated, loops merge at the loop header, and a load only
+ * sees stores that precede it on the paths reaching it.
+ *
+ * The node space matches cg_pt_solve (same generation rules, field objects
+ * included); field slots are created on demand while solving. Structural
+ * statements contribute only their condition/initializer constraints to
+ * their own block — branch bodies, loop bodies, and switch cases live in
+ * separate blocks (the CFG layer places them).
+ *
+ * Known limitations: the boundaries shared with cg_pt_solve above (no
+ * interprocedural flow, UNKNOWN-hidden constructs, indeterminate values
+ * start empty), plus: functions whose CFG entry is NULL get variable nodes
+ * but no block states, and queries over them report unknown.
+ *
+ * Each function is analyzed in isolation: stores into objects shared across
+ * functions (string-literal globals, the unknown object) are not propagated
+ * between functions — sound within the no-interprocedural-flow boundary,
+ * and cg_pt_solve remains the module-wide conservative view.
+ *
+ * `cfgs` holds one CFG per module function, indexed like the functions;
+ * `cfg_count` must equal the module function count. Every non-NULL CFG must
+ * be built from the function at the same index, and no function may appear
+ * twice. CFGs are borrowed; the caller keeps them alive until the solution
+ * is freed.
+ *
+ * Returns NULL when arguments are invalid or memory allocation fails.
+ */
+typedef struct cg_pt_flow_solution {
+    /* The shared generation header: borrowed module, the node space (same
+     * rules as cg_pt_solve; `nodes[i].points_to` holds each node's union
+     * over all block-exit (OUT) states — a diagnostics convenience, not an
+     * any-point summary; query states for point precision), the constraint
+     * list, and `converged` (always true on success: the lattice is finite
+     * and monotone, so the least fixed point is always reached). */
+    cg_pt_solution_t base;
+    /* Borrowed per-function CFGs, indexed like module functions (NULL
+     * entries allowed for functions without a CFG). */
+    const cg_cfg_t *const *cfgs;
+    size_t cfg_count;
+    /* Flat OUT states for every function's blocks in function order: the
+     * state of block `b` of function `f` is
+     * out_states[(offset_f + b) * state_slot_count ... ], where offset_f is
+     * the sum of the block counts of the preceding CFGs. Each state holds
+     * `state_slot_count` sets indexed by node index. NULL when there are no
+     * blocks. Freeing the solution does not depend on the CFGs staying
+     * alive. */
+    cg_pt_set_t *out_states;
+    size_t total_state_blocks;
+    /* Sets allocated per state (>= node_count: field slots can appear while
+     * solving). Index states by node index; slots at or beyond node_count
+     * are allocated but unused. */
+    size_t state_slot_count;
+    /* Number of block transfers applied. */
+    size_t iterations;
+} cg_pt_flow_solution_t;
+
+cg_pt_flow_solution_t *cg_pt_solve_flow(const cg_ir_module_t *module, const cg_cfg_t *const *cfgs,
+                                        size_t cfg_count);
+
+/* Releases solution-owned storage; the module and CFGs stay owned elsewhere. */
+void cg_pt_flow_solution_free(cg_pt_flow_solution_t *solution);
+
+/*
+ * Returns the variable node for `variable`, or NULL when `solution` or
+ * `variable` is NULL or the solution holds no node for the variable.
+ */
+const cg_pt_node_t *cg_pt_flow_find_variable_node(const cg_pt_flow_solution_t *solution,
+                                                  const cg_ir_variable_t *variable);
+
+/*
+ * Returns the OUT-state set of `node` at `block`: the state after executing
+ * the block of the CFG owning `node->function`. Returns NULL when `solution`
+ * or `node` is NULL, the node's function has no CFG, or `block` is out of
+ * range.
+ */
+const cg_pt_set_t *cg_pt_flow_points_to_at(const cg_pt_flow_solution_t *solution,
+                                           const cg_pt_node_t *node, size_t block);
+
+/* --- Alias analysis --- */
+
+/*
+ * Four-way alias classification over points-to sets. Empty sets (values the
+ * analysis does not model, e.g., parameters under no interprocedural flow
+ * or never-assigned pointers) prove nothing and classify as unknown; a
+ * no-alias result requires both sets to be non-empty and disjoint.
+ */
+typedef enum cg_alias_result {
+    /* Both pointers provably reference the same single object. */
+    CG_ALIAS_MUST = 0,
+    /* The points-to sets share at least one possible pointee. */
+    CG_ALIAS_MAY,
+    /* Both sets are non-empty and disjoint. */
+    CG_ALIAS_NO,
+    /* Not provable: a missing node, an empty set, or invalid input. */
+    CG_ALIAS_UNKNOWN,
+} cg_alias_result_t;
+
+/*
+ * Classifies `left` and `right` over the flow-insensitive solution (any
+ * program point). Must-alias holds when both sets are the same single
+ * object; NULL/missing inputs classify as unknown.
+ */
+cg_alias_result_t cg_alias_query(const cg_pt_solution_t *solution, const cg_ir_variable_t *left,
+                                 const cg_ir_variable_t *right);
+
+/*
+ * Classifies `left` and `right` at a program point: the OUT state of
+ * `block` in the CFG of the function both variables belong to. Variables
+ * from different functions, missing nodes, or out-of-range blocks classify
+ * as unknown.
+ */
+cg_alias_result_t cg_alias_query_at(const cg_pt_flow_solution_t *solution,
+                                    const cg_ir_variable_t *left, const cg_ir_variable_t *right,
+                                    size_t block);
 
 #endif /* CGUARD_ANALYSIS_H */

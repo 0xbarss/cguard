@@ -1,70 +1,37 @@
 #include "cguard/analysis.h"
 
+#include "points_to_internal.h"
+
 #include "cguard/ir.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 /*
- * Flow-insensitive, field-insensitive points-to analysis (Andersen-style).
+ * Flow-insensitive points-to analysis (Andersen-style) over the IR.
  *
- * Every parameter and local of the module becomes a variable node;
- * address-taken variables, string literals, and unclassifiable values become
- * object nodes (stack, global, unknown). Constraints are generated in a
- * deterministic statement/expression walk from pointer assignments,
- * address-of operations, dereference loads, and stores through pointers, and
- * a FIFO worklist fixed point grows the points-to sets until nothing changes.
+ * Constraint generation is shared with the flow-sensitive engine (see
+ * points_to_build.c): a deterministic statement/expression walk turns pointer
+ * assignments, address-of operations, dereference loads, field accesses, and
+ * stores through pointers into the constraint list, over the same node space
+ * (variables, stack/global/unknown objects, lazily created field slots).
  *
- * Values that cannot be classified (call results, integer constants, UNKNOWN
- * expressions, ...) contribute one shared UNKNOWN object per solution rather
- * than being dropped, keeping may-alias queries conservative. Points-to sets
- * only grow and the domain is finite, so the fixed point is always reached
- * and is unique regardless of worklist order.
+ * This engine solves the constraints with a FIFO worklist and per-node reader
+ * lists: points-to sets only grow (no kills), growth of a node re-enqueues
+ * its readers, and load constraints dynamically register as readers of every
+ * object (or field slot) they see. The fixed point is unique (monotone,
+ * finite domain), so `converged` is always true on success and repeated runs
+ * produce identical results.
  *
- * Field/array insensitivity: `p->f`, `p[i]`, `&s.f`, and `&a[i]` fold into
- * the pointed-to object or the base variable's object; field sensitivity is
- * added by a later task. Interprocedural flow (parameter/return connections)
- * is likewise a later phase.
- *
- * Iteration safety note: points-to arrays are re-read through their node
- * pointer inside every loop because a write during evaluation can realloc
- * them; node structs themselves never move (no node is created while
- * solving) and points-to sets only ever contain object nodes, so the
- * variable/object node split rules out self-rewriting iterations.
+ * Iteration safety: points-to arrays are re-read through their node pointer
+ * inside every loop because a write during evaluation can realloc them; the
+ * node array itself never reallocs while solving (cg_pt_reserve_field_nodes
+ * reserves the field-slot capacity up front), and points-to sets only ever
+ * contain object nodes, so the variable/object node split rules out
+ * self-rewriting iterations. Field-operation base sets are iterated with a
+ * captured count because an assignment like `p = p->f` can grow the very set
+ * its bases are read from (appends keep earlier indices valid).
  */
-
-/* A constraint value source before it is lowered into a cg_pt_constraint_t. */
-typedef enum cg_pt_value_source_kind {
-    /* Contributes nothing (NULL, function references): no constraint. */
-    CG_PT_VALUE_SOURCE_NONE = 0,
-    /* Contributes pts(node). */
-    CG_PT_VALUE_SOURCE_NODE,
-    /* Contributes the single object `object`. */
-    CG_PT_VALUE_SOURCE_OBJECT,
-    /* Contributes the union of pts(o) over every o in pts(node). */
-    CG_PT_VALUE_SOURCE_LOAD,
-} cg_pt_value_source_kind_t;
-
-typedef struct cg_pt_value_source {
-    cg_pt_value_source_kind_t kind;
-    size_t node;
-    size_t object;
-} cg_pt_value_source_t;
-
-typedef struct cg_pt_builder {
-    cg_pt_solution_t *solution;
-    size_t node_capacity;
-    size_t constraint_capacity;
-    /* Shared unknown object; CG_PT_NO_INDEX until first needed. */
-    size_t unknown_object;
-    bool oom;
-} cg_pt_builder_t;
-
-typedef struct cg_pt_scan {
-    cg_pt_builder_t *builder;
-    /* Function whose body is being scanned; attributes variable nodes. */
-    const cg_ir_function_t *function;
-} cg_pt_scan_t;
 
 /* Constraints reading one node's points-to set (re-run when it grows). */
 typedef struct cg_pt_reader_list {
@@ -75,7 +42,12 @@ typedef struct cg_pt_reader_list {
 
 typedef struct cg_pt_solver {
     cg_pt_solution_t *solution;
+    /* Field-slot creation consults the builder's reserved node capacity. */
+    cg_pt_builder_t *builder;
     cg_pt_reader_list_t *readers;
+    /* Entries allocated in `readers` (node count at build time plus the
+     * field-slot reserve); freeing iterates exactly this many. */
+    size_t reader_count;
     /* FIFO worklist of constraint indices. */
     size_t *queue;
     size_t queue_head;
@@ -85,469 +57,7 @@ typedef struct cg_pt_solver {
     bool oom;
 } cg_pt_solver_t;
 
-/* --- Node and object creation --- */
-
-static cg_pt_node_t *cg_pt_push_node(cg_pt_builder_t *builder, cg_pt_node_kind_t kind,
-                                     cg_pt_object_kind_t object_kind,
-                                     const cg_ir_variable_t *variable,
-                                     const cg_ir_function_t *function, const char *name) {
-    cg_pt_solution_t *solution = builder->solution;
-    if (solution->node_count == builder->node_capacity) {
-        size_t new_capacity = builder->node_capacity == 0 ? 16 : builder->node_capacity * 2;
-        cg_pt_node_t *grown =
-            (cg_pt_node_t *)realloc(solution->nodes, new_capacity * sizeof(*grown));
-        if (grown == NULL) {
-            builder->oom = true;
-            return NULL;
-        }
-        solution->nodes = grown;
-        builder->node_capacity = new_capacity;
-    }
-    cg_pt_node_t *node = &solution->nodes[solution->node_count];
-    /* realloc does not zero the new slot: initialize every field. */
-    node->index = solution->node_count;
-    node->kind = kind;
-    node->object_kind = object_kind;
-    node->variable = variable;
-    node->function = function;
-    node->name = name;
-    node->points_to = NULL;
-    node->point_to_count = 0;
-    node->point_to_capacity = 0;
-    solution->node_count++;
-    return node;
-}
-
-static cg_pt_node_t *cg_pt_find_variable_node_mut(cg_pt_solution_t *solution,
-                                                  const cg_ir_variable_t *variable) {
-    for (size_t idx = 0; idx < solution->node_count; idx++) {
-        cg_pt_node_t *node = &solution->nodes[idx];
-        if (node->kind == CG_PT_NODE_VARIABLE && node->variable == variable) {
-            return node;
-        }
-    }
-    return NULL;
-}
-
-/* Returns the variable node for `variable`, creating it when new. */
-static size_t cg_pt_variable_node(cg_pt_scan_t *scan, const cg_ir_variable_t *variable) {
-    cg_pt_node_t *node = cg_pt_find_variable_node_mut(scan->builder->solution, variable);
-    if (node != NULL) {
-        return node->index;
-    }
-    node = cg_pt_push_node(scan->builder, CG_PT_NODE_VARIABLE, CG_PT_OBJECT_UNKNOWN, variable,
-                           scan->function, variable->name);
-    return node != NULL ? node->index : CG_PT_NO_INDEX;
-}
-
-/* Returns the STACK object of `variable`, creating it on first use. */
-static size_t cg_pt_variable_object(cg_pt_scan_t *scan, const cg_ir_variable_t *variable) {
-    cg_pt_solution_t *solution = scan->builder->solution;
-    for (size_t idx = 0; idx < solution->node_count; idx++) {
-        cg_pt_node_t *node = &solution->nodes[idx];
-        if (node->kind == CG_PT_NODE_OBJECT && node->object_kind == CG_PT_OBJECT_STACK &&
-            node->variable == variable) {
-            return node->index;
-        }
-    }
-    cg_pt_node_t *node = cg_pt_push_node(scan->builder, CG_PT_NODE_OBJECT, CG_PT_OBJECT_STACK,
-                                         variable, scan->function, variable->name);
-    return node != NULL ? node->index : CG_PT_NO_INDEX;
-}
-
-/* Returns the GLOBAL object for a string literal, deduplicated by text. */
-static size_t cg_pt_string_object(cg_pt_scan_t *scan, const char *text) {
-    cg_pt_solution_t *solution = scan->builder->solution;
-    if (text != NULL) {
-        for (size_t idx = 0; idx < solution->node_count; idx++) {
-            cg_pt_node_t *node = &solution->nodes[idx];
-            if (node->kind == CG_PT_NODE_OBJECT && node->object_kind == CG_PT_OBJECT_GLOBAL &&
-                node->name != NULL && strcmp(node->name, text) == 0) {
-                return node->index;
-            }
-        }
-    }
-    cg_pt_node_t *node = cg_pt_push_node(scan->builder, CG_PT_NODE_OBJECT,
-                                         text != NULL ? CG_PT_OBJECT_GLOBAL : CG_PT_OBJECT_UNKNOWN,
-                                         NULL, scan->function, text != NULL ? text : "unknown");
-    return node != NULL ? node->index : CG_PT_NO_INDEX;
-}
-
-/*
- * Returns the single shared UNKNOWN object, creating it on first use. All
- * unclassifiable pointer values contribute this one object so that
- * may-alias queries over them stay conservative.
- */
-static size_t cg_pt_unknown_object(cg_pt_scan_t *scan) {
-    if (scan->builder->unknown_object != CG_PT_NO_INDEX) {
-        return scan->builder->unknown_object;
-    }
-    cg_pt_node_t *node = cg_pt_push_node(scan->builder, CG_PT_NODE_OBJECT, CG_PT_OBJECT_UNKNOWN,
-                                         NULL, scan->function, "unknown");
-    if (node == NULL) {
-        return CG_PT_NO_INDEX;
-    }
-    scan->builder->unknown_object = node->index;
-    return node->index;
-}
-
-/* --- Constraint generation --- */
-
-static cg_pt_constraint_t *cg_pt_add_constraint(cg_pt_builder_t *builder,
-                                                cg_pt_constraint_kind_t kind,
-                                                cg_pt_value_kind_t value, size_t left,
-                                                size_t operand, size_t object, cg_ir_span_t site) {
-    cg_pt_solution_t *solution = builder->solution;
-    if (solution->constraint_count == builder->constraint_capacity) {
-        size_t new_capacity =
-            builder->constraint_capacity == 0 ? 16 : builder->constraint_capacity * 2;
-        cg_pt_constraint_t *grown =
-            (cg_pt_constraint_t *)realloc(solution->constraints, new_capacity * sizeof(*grown));
-        if (grown == NULL) {
-            builder->oom = true;
-            return NULL;
-        }
-        solution->constraints = grown;
-        builder->constraint_capacity = new_capacity;
-    }
-    cg_pt_constraint_t *constraint = &solution->constraints[solution->constraint_count];
-    /* realloc does not zero the new slot: initialize every field. */
-    constraint->kind = kind;
-    constraint->value = value;
-    constraint->left = left;
-    constraint->operand = operand;
-    constraint->object = object;
-    constraint->site = site;
-    solution->constraint_count++;
-    return constraint;
-}
-
-static bool cg_pt_add_constraint_from_source(cg_pt_builder_t *builder, cg_pt_constraint_kind_t kind,
-                                             size_t left, const cg_pt_value_source_t *value,
-                                             cg_ir_span_t site) {
-    switch (value->kind) {
-    case CG_PT_VALUE_SOURCE_NONE:
-        /* Contributes nothing (NULL, function reference): nothing to solve. */
-        return true;
-    case CG_PT_VALUE_SOURCE_NODE:
-        return cg_pt_add_constraint(builder, kind, CG_PT_VALUE_NODE, left, value->node,
-                                    CG_PT_NO_INDEX, site) != NULL;
-    case CG_PT_VALUE_SOURCE_OBJECT:
-        return cg_pt_add_constraint(builder, kind, CG_PT_VALUE_OBJECT, left, CG_PT_NO_INDEX,
-                                    value->object, site) != NULL;
-    case CG_PT_VALUE_SOURCE_LOAD:
-        return cg_pt_add_constraint(builder, kind, CG_PT_VALUE_LOAD, left, value->node,
-                                    CG_PT_NO_INDEX, site) != NULL;
-    }
-    return true;
-}
-
-/* True when the variable's type could hold a pointer. Missing type
- * information stays modeled because it cannot be proven non-pointer. */
-static bool cg_pt_type_may_hold_pointer(const cg_ir_variable_t *variable) {
-    if (variable->type == NULL) {
-        return true;
-    }
-    return variable->type->kind == CG_IR_TYPE_POINTER || variable->type->kind == CG_IR_TYPE_UNKNOWN;
-}
-
-/*
- * Resolves the variable node a storage expression refers to (`p`, `*p`,
- * `p[i]`, `p->f`, and casts thereof), or CG_PT_NO_INDEX when the expression
- * does not resolve to a variable (e.g., a call result).
- */
-static size_t cg_pt_resolve_node(cg_pt_scan_t *scan, const cg_ir_expr_t *expr) {
-    if (expr == NULL) {
-        return CG_PT_NO_INDEX;
-    }
-    switch (expr->kind) {
-    case CG_IR_EXPR_VAR_REF:
-        return expr->as.var != NULL ? cg_pt_variable_node(scan, expr->as.var) : CG_PT_NO_INDEX;
-    case CG_IR_EXPR_CAST:
-        return cg_pt_resolve_node(scan, expr->as.cast.operand);
-    case CG_IR_EXPR_DEREF:
-        return cg_pt_resolve_node(scan, expr->as.operand);
-    case CG_IR_EXPR_INDEX:
-        return cg_pt_resolve_node(scan, expr->as.index.base);
-    case CG_IR_EXPR_FIELD:
-        return cg_pt_resolve_node(scan, expr->as.field.base);
-    default:
-        return CG_PT_NO_INDEX;
-    }
-}
-
-static bool cg_pt_classify_value(cg_pt_scan_t *scan, const cg_ir_expr_t *expr,
-                                 cg_pt_value_source_t *out);
-
-/* Sources an unclassifiable value as the shared unknown object. */
-static bool cg_pt_source_unknown(cg_pt_scan_t *scan, cg_pt_value_source_t *out) {
-    size_t unknown = cg_pt_unknown_object(scan);
-    if (unknown == CG_PT_NO_INDEX) {
-        return false;
-    }
-    out->kind = CG_PT_VALUE_SOURCE_OBJECT;
-    out->object = unknown;
-    return true;
-}
-
-/*
- * Classifies `&p->f` / `&p[i]`: the address lies inside the pointee, so
- * field-insensitively it coarsely aliases the base pointer's value. Returns
- * false when the base does not resolve (the caller falls back to unknown).
- */
-static bool cg_pt_classify_addr_of_element(cg_pt_scan_t *scan, const cg_ir_expr_t *target,
-                                           cg_pt_value_source_t *out) {
-    const cg_ir_expr_t *base =
-        target->kind == CG_IR_EXPR_INDEX ? target->as.index.base : target->as.field.base;
-    const cg_ir_expr_t *base_target = base;
-    while (base_target != NULL && base_target->kind == CG_IR_EXPR_CAST) {
-        base_target = base_target->as.cast.operand;
-    }
-    if (base_target != NULL && base_target->kind == CG_IR_EXPR_DEREF) {
-        size_t node = cg_pt_resolve_node(scan, base_target->as.operand);
-        if (node != CG_PT_NO_INDEX) {
-            out->kind = CG_PT_VALUE_SOURCE_NODE;
-            out->node = node;
-            return true;
-        }
-    }
-    return false;
-}
-
-/*
- * Classifies the value of an address-of operand. Direct variables and
- * variable-based subscripts/fields yield the addressed variable's object;
- * pointer-based operands (`&*p`, `&p->f`, `&p[i]`) coarsely alias the base
- * pointer's target, so they yield that pointer node (field sensitivity for
- * pointee objects comes with a later task).
- */
-static bool cg_pt_classify_addr_of(cg_pt_scan_t *scan, const cg_ir_expr_t *operand,
-                                   cg_pt_value_source_t *out) {
-    const cg_ir_expr_t *target = operand;
-    while (target != NULL && target->kind == CG_IR_EXPR_CAST) {
-        target = target->as.cast.operand;
-    }
-    if (target == NULL) {
-        return true;
-    }
-    if (target->kind == CG_IR_EXPR_VAR_REF) {
-        size_t object =
-            target->as.var != NULL ? cg_pt_variable_object(scan, target->as.var) : CG_PT_NO_INDEX;
-        if (object == CG_PT_NO_INDEX) {
-            return false;
-        }
-        out->kind = CG_PT_VALUE_SOURCE_OBJECT;
-        out->object = object;
-        return true;
-    }
-    if (target->kind == CG_IR_EXPR_DEREF) {
-        /* &*p is p itself: the pointer value. */
-        cg_pt_value_source_t inner;
-        memset(&inner, 0, sizeof(inner));
-        if (!cg_pt_classify_value(scan, target->as.operand, &inner)) {
-            return false;
-        }
-        if (inner.kind == CG_PT_VALUE_SOURCE_NODE) {
-            *out = inner;
-            return true;
-        }
-    } else if ((target->kind == CG_IR_EXPR_INDEX || target->kind == CG_IR_EXPR_FIELD) &&
-               cg_pt_classify_addr_of_element(scan, target, out)) {
-        return true;
-    }
-    return cg_pt_source_unknown(scan, out);
-}
-
-/* Loads through a resolved pointer node; unresolved bases yield unknowns. */
-static bool cg_pt_classify_load(cg_pt_scan_t *scan, const cg_ir_expr_t *base,
-                                cg_pt_value_source_t *out) {
-    size_t node = cg_pt_resolve_node(scan, base);
-    if (node != CG_PT_NO_INDEX) {
-        out->kind = CG_PT_VALUE_SOURCE_LOAD;
-        out->node = node;
-        return true;
-    }
-    return cg_pt_source_unknown(scan, out);
-}
-
-static bool cg_pt_classify_value(cg_pt_scan_t *scan, const cg_ir_expr_t *expr,
-                                 cg_pt_value_source_t *out) {
-    memset(out, 0, sizeof(*out));
-    if (expr == NULL) {
-        return true;
-    }
-    switch (expr->kind) {
-    case CG_IR_EXPR_VAR_REF: {
-        const cg_ir_variable_t *var = expr->as.var;
-        if (var == NULL) {
-            return true;
-        }
-        if (var->type != NULL && var->type->kind == CG_IR_TYPE_ARRAY) {
-            /* Array decay: `p = a` points at the array object. */
-            size_t object = cg_pt_variable_object(scan, var);
-            if (object == CG_PT_NO_INDEX) {
-                return false;
-            }
-            out->kind = CG_PT_VALUE_SOURCE_OBJECT;
-            out->object = object;
-            return true;
-        }
-        size_t node = cg_pt_variable_node(scan, var);
-        if (node == CG_PT_NO_INDEX) {
-            return false;
-        }
-        out->kind = CG_PT_VALUE_SOURCE_NODE;
-        out->node = node;
-        return true;
-    }
-    case CG_IR_EXPR_ADDR_OF:
-        return cg_pt_classify_addr_of(scan, expr->as.operand, out);
-    case CG_IR_EXPR_DEREF:
-        return cg_pt_classify_load(scan, expr->as.operand, out);
-    case CG_IR_EXPR_INDEX:
-        return cg_pt_classify_load(scan, expr->as.index.base, out);
-    case CG_IR_EXPR_FIELD:
-        return cg_pt_classify_load(scan, expr->as.field.base, out);
-    case CG_IR_EXPR_CAST:
-        return cg_pt_classify_value(scan, expr->as.cast.operand, out);
-    case CG_IR_EXPR_CONST_NULL:
-    case CG_IR_EXPR_FUNC_REF:
-        /* NULL and function references contribute no objects. */
-        return true;
-    case CG_IR_EXPR_CONST_STRING: {
-        size_t object = cg_pt_string_object(scan, expr->as.const_string);
-        if (object == CG_PT_NO_INDEX) {
-            return false;
-        }
-        out->kind = CG_PT_VALUE_SOURCE_OBJECT;
-        out->object = object;
-        return true;
-    }
-    default:
-        /* Calls, integer/float constants, binary/unary results (pointer
-         * arithmetic), and UNKNOWN expressions are unclassifiable. */
-        return cg_pt_source_unknown(scan, out);
-    }
-}
-
-/* Records the object of a direct `&variable` (or `&a[i]` / `&s.f`) so
- * address-taken storage exists even when the address flows into an unmodeled
- * context such as a call argument. Pointer-based operands (`&p->f`, `&p[i]`)
- * point into the pointee and are covered by field sensitivity later. */
-static bool cg_pt_register_addr_of(cg_pt_scan_t *scan, const cg_ir_expr_t *operand) {
-    const cg_ir_expr_t *target = operand;
-    while (target != NULL && target->kind == CG_IR_EXPR_CAST) {
-        target = target->as.cast.operand;
-    }
-    if (target == NULL) {
-        return true;
-    }
-    const cg_ir_expr_t *base = NULL;
-    if (target->kind == CG_IR_EXPR_VAR_REF) {
-        base = target;
-    } else if (target->kind == CG_IR_EXPR_INDEX) {
-        base = target->as.index.base;
-    } else if (target->kind == CG_IR_EXPR_FIELD) {
-        base = target->as.field.base;
-    } else {
-        return true;
-    }
-    if (base != NULL && base->kind == CG_IR_EXPR_VAR_REF && base->as.var != NULL) {
-        return cg_pt_variable_object(scan, base->as.var) != CG_PT_NO_INDEX;
-    }
-    return true;
-}
-
-static bool cg_pt_collect_expr(cg_pt_scan_t *scan, const cg_ir_expr_t *expr) {
-    if (expr == NULL) {
-        return true;
-    }
-    switch (expr->kind) {
-    case CG_IR_EXPR_ADDR_OF:
-        return cg_pt_register_addr_of(scan, expr->as.operand) &&
-               cg_pt_collect_expr(scan, expr->as.operand);
-    case CG_IR_EXPR_DEREF:
-    case CG_IR_EXPR_CAST:
-    case CG_IR_EXPR_UNARY:
-        return cg_pt_collect_expr(scan, expr->as.operand);
-    case CG_IR_EXPR_FIELD:
-        return cg_pt_collect_expr(scan, expr->as.field.base);
-    case CG_IR_EXPR_INDEX:
-        return cg_pt_collect_expr(scan, expr->as.index.base) &&
-               cg_pt_collect_expr(scan, expr->as.index.index);
-    case CG_IR_EXPR_BINARY:
-        return cg_pt_collect_expr(scan, expr->as.binary.lhs) &&
-               cg_pt_collect_expr(scan, expr->as.binary.rhs);
-    case CG_IR_EXPR_CALL: {
-        if (!cg_pt_collect_expr(scan, expr->as.call.callee)) {
-            return false;
-        }
-        for (size_t idx = 0; idx < expr->as.call.arg_count && !scan->builder->oom; idx++) {
-            if (!cg_pt_collect_expr(scan, expr->as.call.args[idx])) {
-                return false;
-            }
-        }
-        return true;
-    }
-    default:
-        /* Leaves: constants, var/func refs, unknown expressions. */
-        return true;
-    }
-}
-
-static bool cg_pt_emit_assign(cg_pt_scan_t *scan, const cg_ir_expr_t *target,
-                              const cg_ir_expr_t *value, cg_ir_span_t site) {
-    if (target->kind == CG_IR_EXPR_VAR_REF) {
-        const cg_ir_variable_t *var = target->as.var;
-        if (var == NULL || !cg_pt_type_may_hold_pointer(var)) {
-            /* Non-pointer destinations cannot hold objects; skipping keeps
-             * their (empty) points-to sets clean. */
-            return true;
-        }
-        size_t dest = cg_pt_variable_node(scan, var);
-        if (dest == CG_PT_NO_INDEX) {
-            return false;
-        }
-        cg_pt_value_source_t source;
-        if (!cg_pt_classify_value(scan, value, &source)) {
-            return false;
-        }
-        return cg_pt_add_constraint_from_source(scan->builder, CG_PT_CONST_ASSIGN, dest, &source,
-                                                site);
-    }
-    /* Stores through `*p`, `p->f`, `p[i]`, and casts thereof. */
-    size_t pointer_node = cg_pt_resolve_node(scan, target);
-    if (pointer_node == CG_PT_NO_INDEX) {
-        /* Unresolvable store target (documented limitation): ignored. */
-        return true;
-    }
-    cg_pt_value_source_t source;
-    if (!cg_pt_classify_value(scan, value, &source)) {
-        return false;
-    }
-    return cg_pt_add_constraint_from_source(scan->builder, CG_PT_CONST_STORE, pointer_node, &source,
-                                            site);
-}
-
-static bool cg_pt_emit_decl(cg_pt_scan_t *scan, const cg_ir_variable_t *var) {
-    if (!cg_pt_type_may_hold_pointer(var)) {
-        return true;
-    }
-    size_t dest = cg_pt_variable_node(scan, var);
-    if (dest == CG_PT_NO_INDEX) {
-        return false;
-    }
-    if (var->initializer == NULL) {
-        return true;
-    }
-    cg_pt_value_source_t source;
-    if (!cg_pt_classify_value(scan, var->initializer, &source)) {
-        return false;
-    }
-    bool added = cg_pt_add_constraint_from_source(scan->builder, CG_PT_CONST_ASSIGN, dest, &source,
-                                                  var->span);
-    return added && cg_pt_collect_expr(scan, var->initializer);
-}
+/* --- Constraint generation: statement walk --- */
 
 static bool cg_pt_scan_stmt(cg_pt_scan_t *scan, const cg_ir_stmt_t *stmt);
 
@@ -621,23 +131,14 @@ static bool cg_pt_scan_stmt(cg_pt_scan_t *scan, const cg_ir_stmt_t *stmt) {
 }
 
 static bool cg_pt_scan_function(cg_pt_builder_t *builder, cg_ir_function_t *function) {
-    cg_pt_scan_t scan;
-    memset(&scan, 0, sizeof(scan));
-    scan.builder = builder;
-    scan.function = function;
-    for (size_t idx = 0; idx < function->param_count && !builder->oom; idx++) {
-        if (function->params[idx] != NULL &&
-            cg_pt_variable_node(&scan, function->params[idx]) == CG_PT_NO_INDEX) {
-            return false;
-        }
-    }
-    for (size_t idx = 0; idx < function->local_count && !builder->oom; idx++) {
-        if (function->locals[idx] != NULL &&
-            cg_pt_variable_node(&scan, function->locals[idx]) == CG_PT_NO_INDEX) {
-            return false;
-        }
+    if (!cg_pt_create_variables(builder, function)) {
+        return false;
     }
     if (function->is_definition && function->body != NULL) {
+        cg_pt_scan_t scan;
+        memset(&scan, 0, sizeof(scan));
+        scan.builder = builder;
+        scan.function = function;
         return cg_pt_scan_stmt(&scan, function->body);
     }
     return !builder->oom;
@@ -661,7 +162,8 @@ static bool cg_pt_reader_list_push(cg_pt_reader_list_t *list, size_t value) {
 }
 
 /* Registers `constraint` as a reader of `node`'s points-to set (at most
- * once; load constraints register dynamically on the objects they see). */
+ * once; load and field-load constraints register dynamically on the objects
+ * or field slots they see). */
 static bool cg_pt_register_reader(cg_pt_solver_t *solver, size_t node, size_t constraint) {
     cg_pt_reader_list_t *list = &solver->readers[node];
     for (size_t idx = 0; idx < list->count; idx++) {
@@ -674,18 +176,25 @@ static bool cg_pt_register_reader(cg_pt_solver_t *solver, size_t node, size_t co
 
 static bool cg_pt_build_readers(cg_pt_solver_t *solver) {
     cg_pt_solution_t *solution = solver->solution;
+    /* Field slots appear while solving; the readers array covers them via
+     * the reserved capacity. */
+    solver->reader_count = solution->node_count + solver->builder->field_node_reserve;
     solver->readers = (cg_pt_reader_list_t *)calloc(
-        solution->node_count > 0 ? solution->node_count : 1, sizeof(*solver->readers));
+        solver->reader_count > 0 ? solver->reader_count : 1, sizeof(*solver->readers));
     if (solver->readers == NULL) {
         solver->oom = true;
         return false;
     }
     for (size_t idx = 0; idx < solution->constraint_count; idx++) {
         const cg_pt_constraint_t *constraint = &solution->constraints[idx];
-        bool reads_operand =
-            constraint->value == CG_PT_VALUE_NODE || constraint->value == CG_PT_VALUE_LOAD;
+        bool reads_operand = constraint->value == CG_PT_VALUE_NODE ||
+                             constraint->value == CG_PT_VALUE_LOAD ||
+                             constraint->value == CG_PT_VALUE_FIELD_LOAD ||
+                             constraint->value == CG_PT_VALUE_FIELD_ADDR;
         size_t pointer_node =
-            constraint->kind == CG_PT_CONST_STORE ? constraint->left : CG_PT_NO_INDEX;
+            constraint->kind == CG_PT_CONST_STORE || constraint->kind == CG_PT_CONST_STORE_FIELD
+                ? constraint->left
+                : CG_PT_NO_INDEX;
         if (pointer_node != CG_PT_NO_INDEX && !cg_pt_register_reader(solver, pointer_node, idx)) {
             solver->oom = true;
             return false;
@@ -790,26 +299,123 @@ static bool cg_pt_apply_load(cg_pt_solver_t *solver, size_t constraint, size_t p
     return true;
 }
 
+/* Resolves the field-slot node for a field operation's base, failing the
+ * solve when the reserved capacity is exhausted (a reserve-bound bug). */
+static size_t cg_pt_field_slot_or_fail(cg_pt_solver_t *solver, size_t base, size_t field_index) {
+    bool failed = false;
+    size_t slot = cg_pt_field_slot(solver->builder, base, field_index, &failed);
+    if (slot == CG_PT_NO_INDEX || failed) {
+        solver->oom = true;
+    }
+    return slot;
+}
+
+/*
+ * Adds a FIELD_LOAD / FIELD_ADDR value contribution to `target`: the field
+ * slots of the operand's bases (an object operand is a single fixed base; a
+ * variable operand contributes its points-to set). Bases iterate with a
+ * captured count: an assignment such as `p = p->f` can grow the very set the
+ * bases are read from, and appends keep earlier indices valid. Field-load
+ * constraints register as readers of the slots they read so later stores
+ * into those slots re-trigger them.
+ */
+static bool cg_pt_add_field_value_to(cg_pt_solver_t *solver, size_t constraint_index, size_t target,
+                                     const cg_pt_constraint_t *constraint, size_t value_field) {
+    cg_pt_node_t *operand = &solver->solution->nodes[constraint->operand];
+    bool fixed_base = operand->kind == CG_PT_NODE_OBJECT;
+    size_t base_count = fixed_base ? 1 : operand->point_to_count;
+    for (size_t idx = 0; idx < base_count; idx++) {
+        size_t base = fixed_base ? constraint->operand
+                                 : solver->solution->nodes[constraint->operand].points_to[idx];
+        size_t slot = cg_pt_field_slot_or_fail(solver, base, value_field);
+        if (slot == CG_PT_NO_INDEX) {
+            return false;
+        }
+        if (constraint->value == CG_PT_VALUE_FIELD_ADDR) {
+            /* The slot node itself is the value; no slot contents read. */
+            if (!cg_pt_add_object_to(solver, target, slot)) {
+                return false;
+            }
+            continue;
+        }
+        if (!cg_pt_register_reader(solver, slot, constraint_index)) {
+            solver->oom = true;
+            return false;
+        }
+        cg_pt_node_t *slot_node = &solver->solution->nodes[slot];
+        for (size_t inner = 0; inner < slot_node->point_to_count; inner++) {
+            if (!cg_pt_add_object_to(solver, target, slot_node->points_to[inner])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * Adds the constraint's value contribution to `target`. `value_field` is
+ * the field a FIELD_LOAD / FIELD_ADDR value reads (the assignment's own
+ * field, or a store's `value_field_index`).
+ */
+static bool cg_pt_add_value_to(cg_pt_solver_t *solver, size_t constraint_index, size_t target,
+                               const cg_pt_constraint_t *constraint, size_t value_field) {
+    switch (constraint->value) {
+    case CG_PT_VALUE_OBJECT:
+        return cg_pt_add_object_to(solver, target, constraint->object);
+    case CG_PT_VALUE_NODE: {
+        cg_pt_node_t *operand = &solver->solution->nodes[constraint->operand];
+        for (size_t idx = 0; idx < operand->point_to_count; idx++) {
+            if (!cg_pt_add_object_to(solver, target, operand->points_to[idx])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case CG_PT_VALUE_LOAD:
+        return cg_pt_apply_load(solver, constraint_index, constraint->operand, target);
+    case CG_PT_VALUE_FIELD_LOAD:
+    case CG_PT_VALUE_FIELD_ADDR:
+        return cg_pt_add_field_value_to(solver, constraint_index, target, constraint, value_field);
+    }
+    return true;
+}
+
 static bool cg_pt_eval_store(cg_pt_solver_t *solver, size_t constraint_index,
                              const cg_pt_constraint_t *constraint) {
     cg_pt_node_t *pointer = &solver->solution->nodes[constraint->left];
     for (size_t idx = 0; idx < pointer->point_to_count; idx++) {
         size_t target = pointer->points_to[idx];
-        if (constraint->value == CG_PT_VALUE_OBJECT) {
-            if (!cg_pt_add_object_to(solver, target, constraint->object)) {
-                return false;
-            }
-        } else if (constraint->value == CG_PT_VALUE_LOAD) {
-            if (!cg_pt_apply_load(solver, constraint_index, constraint->operand, target)) {
-                return false;
-            }
-        } else {
-            cg_pt_node_t *operand = &solver->solution->nodes[constraint->operand];
-            for (size_t inner = 0; inner < operand->point_to_count; inner++) {
-                if (!cg_pt_add_object_to(solver, target, operand->points_to[inner])) {
-                    return false;
-                }
-            }
+        if (!cg_pt_add_value_to(solver, constraint_index, target, constraint,
+                                constraint->value_field_index)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* STORE_FIELD: the value lands in the field slot of every base. An object
+ * `left` is a single fixed base (`s.f = v`); a variable `left` contributes
+ * its points-to set (`p->f = v`). The bases' sets cannot grow during this
+ * evaluation (slots are distinct nodes from `left`), so the loop iterates
+ * directly. */
+static bool cg_pt_eval_store_field(cg_pt_solver_t *solver, size_t constraint_index,
+                                   const cg_pt_constraint_t *constraint) {
+    cg_pt_node_t *left = &solver->solution->nodes[constraint->left];
+    if (left->kind == CG_PT_NODE_OBJECT) {
+        size_t slot = cg_pt_field_slot_or_fail(solver, constraint->left, constraint->field_index);
+        return slot != CG_PT_NO_INDEX &&
+               cg_pt_add_value_to(solver, constraint_index, slot, constraint,
+                                  constraint->value_field_index);
+    }
+    for (size_t idx = 0; idx < left->point_to_count; idx++) {
+        size_t slot =
+            cg_pt_field_slot_or_fail(solver, left->points_to[idx], constraint->field_index);
+        if (slot == CG_PT_NO_INDEX) {
+            return false;
+        }
+        if (!cg_pt_add_value_to(solver, constraint_index, slot, constraint,
+                                constraint->value_field_index)) {
+            return false;
         }
     }
     return true;
@@ -820,19 +426,11 @@ static bool cg_pt_eval_constraint(cg_pt_solver_t *solver, size_t constraint_inde
     if (constraint->kind == CG_PT_CONST_STORE) {
         return cg_pt_eval_store(solver, constraint_index, constraint);
     }
-    if (constraint->value == CG_PT_VALUE_OBJECT) {
-        return cg_pt_add_object_to(solver, constraint->left, constraint->object);
+    if (constraint->kind == CG_PT_CONST_STORE_FIELD) {
+        return cg_pt_eval_store_field(solver, constraint_index, constraint);
     }
-    if (constraint->value == CG_PT_VALUE_LOAD) {
-        return cg_pt_apply_load(solver, constraint_index, constraint->operand, constraint->left);
-    }
-    cg_pt_node_t *operand = &solver->solution->nodes[constraint->operand];
-    for (size_t idx = 0; idx < operand->point_to_count; idx++) {
-        if (!cg_pt_add_object_to(solver, constraint->left, operand->points_to[idx])) {
-            return false;
-        }
-    }
-    return true;
+    return cg_pt_add_value_to(solver, constraint_index, constraint->left, constraint,
+                              constraint->field_index);
 }
 
 static bool cg_pt_run_solver(cg_pt_solver_t *solver) {
@@ -861,7 +459,9 @@ static bool cg_pt_run_solver(cg_pt_solver_t *solver) {
 
 static void cg_pt_free_solver(cg_pt_solver_t *solver) {
     if (solver->readers != NULL) {
-        for (size_t idx = 0; idx < solver->solution->node_count; idx++) {
+        /* Iterate the allocated entry count (field slots created while
+         * solving keep their reader lists within the reserve). */
+        for (size_t idx = 0; idx < solver->reader_count; idx++) {
             free((void *)solver->readers[idx].items);
         }
         free(solver->readers);
@@ -896,14 +496,21 @@ cg_pt_solution_t *cg_pt_solve(const cg_ir_module_t *module) {
         cg_ir_function_t *function = cg_ir_module_function_at(module, idx);
         built = function != NULL && cg_pt_scan_function(&builder, function);
     }
-    built = built && !builder.oom;
+    /* Field slots are created while solving; reserve their capacity so the
+     * node array stays stable across the fixed point. */
+    built = built && cg_pt_reserve_field_nodes(&builder);
 
     cg_pt_solver_t solver;
     memset(&solver, 0, sizeof(solver));
     solver.solution = solution;
+    solver.builder = &builder;
     bool solved = built && cg_pt_build_readers(&solver) && cg_pt_run_solver(&solver) && !solver.oom;
 
     cg_pt_free_solver(&solver);
+    /* The builder owns the collected field-index list; the solution does
+     * not outlive the builder's bookkeeping. */
+    free(builder.field_indices);
+    builder.field_indices = NULL;
     if (!solved) {
         cg_pt_solution_free(solution);
         return NULL;
