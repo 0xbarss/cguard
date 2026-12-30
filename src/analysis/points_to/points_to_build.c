@@ -2,6 +2,7 @@
 
 #include "cguard/analysis.h"
 #include "cguard/ir.h"
+#include "cguard/ownership.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -20,7 +21,7 @@
  * field access); `s.f` forms resolve through FIELD{VAR_REF(s)} on a direct
  * struct/union variable. Nested field paths (`p->a.b`), array elements, and
  * unresolvable bases fold coarsely into the base object (the flow-insensitive
- * Task-10 behavior), which keeps every field slot keyed by a non-field base
+ * engine's folding), which keeps every field slot keyed by a non-field base
  * object and a collected field index.
  */
 
@@ -50,6 +51,7 @@ static cg_pt_node_t *cg_pt_push_node(cg_pt_builder_t *builder, cg_pt_node_kind_t
     node->variable = variable;
     node->function = function;
     node->name = name;
+    node->allocation = NULL;
     node->field_base = CG_PT_NO_INDEX;
     node->field_index = CG_PT_NO_INDEX;
     node->points_to = NULL;
@@ -112,6 +114,40 @@ static size_t cg_pt_string_object(cg_pt_scan_t *scan, const char *text) {
                                          text != NULL ? CG_PT_OBJECT_GLOBAL : CG_PT_OBJECT_UNKNOWN,
                                          NULL, scan->function, text != NULL ? text : "unknown");
     return node != NULL ? node->index : CG_PT_NO_INDEX;
+}
+
+size_t cg_pt_heap_object(cg_pt_scan_t *scan, const cg_ir_expr_t *call) {
+    cg_pt_builder_t *builder = scan->builder;
+    for (size_t idx = 0; idx < builder->heap_site_count; idx++) {
+        if (builder->heap_sites[idx].call == call) {
+            return builder->heap_sites[idx].node;
+        }
+    }
+    /* The caller guarantees a recognized allocation call: a plain
+     * function-reference callee whose name is the diagnostic label. */
+    const cg_ir_expr_t *callee = call->as.call.callee;
+    const char *name = callee != NULL ? callee->as.func_ref.func_name : NULL;
+    cg_pt_node_t *node = cg_pt_push_node(scan->builder, CG_PT_NODE_OBJECT, CG_PT_OBJECT_HEAP, NULL,
+                                         scan->function, name);
+    if (node == NULL) {
+        return CG_PT_NO_INDEX;
+    }
+    node->allocation = call;
+    if (builder->heap_site_count == builder->heap_site_capacity) {
+        size_t new_capacity =
+            builder->heap_site_capacity == 0 ? 4 : builder->heap_site_capacity * 2;
+        cg_pt_heap_site_t *grown =
+            (cg_pt_heap_site_t *)realloc(builder->heap_sites, new_capacity * sizeof(*grown));
+        if (grown == NULL) {
+            builder->oom = true;
+            return CG_PT_NO_INDEX;
+        }
+        builder->heap_sites = grown;
+        builder->heap_site_capacity = new_capacity;
+    }
+    builder->heap_sites[builder->heap_site_count] = (cg_pt_heap_site_t){call, node->index};
+    builder->heap_site_count++;
+    return node->index;
 }
 
 /*
@@ -588,11 +624,70 @@ static bool cg_pt_classify_value(cg_pt_scan_t *scan, const cg_ir_expr_t *expr,
         out->object = object;
         return true;
     }
+    case CG_IR_EXPR_CALL: {
+        /* Modeled allocation calls contribute the call site's heap object;
+         * other calls are unclassifiable. The kind itself belongs to the
+         * resource model, which reads it back from the call. */
+        cg_resource_alloc_kind_t kind = CG_RESOURCE_ALLOC_MALLOC;
+        if (!cg_resource_call_alloc_kind(expr, &kind)) {
+            return cg_pt_source_unknown(scan, out);
+        }
+        size_t object = cg_pt_heap_object(scan, expr);
+        if (object == CG_PT_NO_INDEX) {
+            return false;
+        }
+        out->kind = CG_PT_VALUE_SOURCE_OBJECT;
+        out->object = object;
+        return true;
+    }
     default:
-        /* Calls, integer/float constants, binary/unary results (pointer
+        /* Integer/float constants, binary/unary results (pointer
          * arithmetic), and UNKNOWN expressions are unclassifiable. */
         return cg_pt_source_unknown(scan, out);
     }
+}
+
+/* Records the modeled pointer-operation event for `call` (free / realloc
+ * replacement); other calls record nothing. Events are deduplicated by
+ * call: a walk visits each expression once. */
+bool cg_pt_record_event(cg_pt_scan_t *scan, const cg_ir_expr_t *call) {
+    cg_pt_builder_t *builder = scan->builder;
+    for (size_t idx = 0; idx < builder->event_count; idx++) {
+        if (builder->events[idx].call == call) {
+            return true;
+        }
+    }
+    cg_resource_alloc_kind_t kind = CG_RESOURCE_ALLOC_MALLOC;
+    bool is_alloc = cg_resource_call_alloc_kind(call, &kind);
+    bool is_release = cg_resource_call_is_release(call);
+    if (!is_release && !(is_alloc && kind == CG_RESOURCE_ALLOC_REALLOC)) {
+        return true;
+    }
+    if (builder->event_count == builder->event_capacity) {
+        size_t new_capacity = builder->event_capacity == 0 ? 4 : builder->event_capacity * 2;
+        cg_pt_event_t *grown =
+            (cg_pt_event_t *)realloc(builder->events, new_capacity * sizeof(*grown));
+        if (grown == NULL) {
+            builder->oom = true;
+            return false;
+        }
+        builder->events = grown;
+        builder->event_capacity = new_capacity;
+    }
+    cg_pt_event_t *event = &builder->events[builder->event_count];
+    /* realloc does not zero the new slot: initialize every field. */
+    event->kind = is_release ? CG_PT_EVENT_FREE : CG_PT_EVENT_REPLACE;
+    event->call = call;
+    event->mark = builder->solution->constraint_count;
+    event->site = call->span;
+    memset(&event->value, 0, sizeof(event->value));
+    if (call->as.call.arg_count > 0 && call->as.call.args[0] != NULL) {
+        if (!cg_pt_classify_value(scan, call->as.call.args[0], &event->value)) {
+            return false;
+        }
+    }
+    builder->event_count++;
+    return true;
 }
 
 /* Records the object of a direct `&variable` (or `&a[i]` / `&s.f`) so
@@ -641,6 +736,9 @@ bool cg_pt_collect_expr(cg_pt_scan_t *scan, const cg_ir_expr_t *expr) {
         return cg_pt_collect_expr(scan, expr->as.binary.lhs) &&
                cg_pt_collect_expr(scan, expr->as.binary.rhs);
     case CG_IR_EXPR_CALL: {
+        if (!cg_pt_record_event(scan, expr)) {
+            return false;
+        }
         if (!cg_pt_collect_expr(scan, expr->as.call.callee)) {
             return false;
         }
@@ -732,13 +830,18 @@ bool cg_pt_emit_decl(cg_pt_scan_t *scan, const cg_ir_variable_t *var) {
     if (var->initializer == NULL) {
         return true;
     }
+    /* Collect (recording modeled operations) before the declaration's
+     * constraint: the operations apply to the state the declaration has not
+     * yet assigned. */
+    if (!cg_pt_collect_expr(scan, var->initializer)) {
+        return false;
+    }
     cg_pt_value_source_t source;
     if (!cg_pt_classify_value(scan, var->initializer, &source)) {
         return false;
     }
-    bool added = cg_pt_add_constraint_from_source(scan->builder, CG_PT_CONST_ASSIGN, dest, &source,
-                                                  CG_PT_NO_INDEX, var->span);
-    return added && cg_pt_collect_expr(scan, var->initializer);
+    return cg_pt_add_constraint_from_source(scan->builder, CG_PT_CONST_ASSIGN, dest, &source,
+                                            CG_PT_NO_INDEX, var->span);
 }
 
 bool cg_pt_create_variables(cg_pt_builder_t *builder, cg_ir_function_t *function) {

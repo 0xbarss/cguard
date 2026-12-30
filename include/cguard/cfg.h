@@ -36,8 +36,7 @@
  *    terminate their block as opaque with no outgoing edges and increment
  *    unresolved_jump_count.
  *  - Non-local jumps such as setjmp/longjmp appear as ordinary calls in the
- *    IR and are not detectable at this layer; library models handle them in
- *    a later phase.
+ *    IR and are not detectable at this layer; library models handle them.
  */
 
 typedef enum cg_cfg_edge_kind {

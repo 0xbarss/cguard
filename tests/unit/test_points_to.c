@@ -306,6 +306,66 @@ static int test_unknown_call_result(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* Allocator calls in value position produce per-call-site heap objects
+ * (resource modeling), so two allocations stay disjoint; other calls remain
+ * unknown. */
+static int test_allocator_call_heap_objects(cg_test_runner_t *runner) {
+    pt_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_p = add_local(&env, func, "p", env.ptr_type, 2);
+    cg_ir_variable_t *var_q = add_local(&env, func, "q", env.ptr_type, 2);
+    CG_TEST_ASSERT(runner, func != NULL && var_p != NULL && var_q != NULL);
+
+    cg_ir_expr_t *size_one = cg_ir_expr_const_int(env.module, 10, env.int_type, span_on_line(3));
+    cg_ir_expr_t *args_one[1] = {size_one};
+    cg_ir_expr_t *alloc_one =
+        size_one != NULL
+            ? cg_ir_expr_call(env.module,
+                              cg_ir_expr_func_ref(env.module, "malloc", NULL, span_on_line(3)),
+                              args_one, 1, span_on_line(3))
+            : NULL;
+    cg_ir_stmt_t *assign_one =
+        alloc_one != NULL ? assign(&env, var_ref(&env, var_p, 3), alloc_one, 3) : NULL;
+    cg_ir_expr_t *size_two = cg_ir_expr_const_int(env.module, 20, env.int_type, span_on_line(4));
+    cg_ir_expr_t *args_two[1] = {size_two};
+    cg_ir_expr_t *alloc_two =
+        size_two != NULL
+            ? cg_ir_expr_call(env.module,
+                              cg_ir_expr_func_ref(env.module, "malloc", NULL, span_on_line(4)),
+                              args_two, 1, span_on_line(4))
+            : NULL;
+    cg_ir_stmt_t *assign_two =
+        alloc_two != NULL ? assign(&env, var_ref(&env, var_q, 4), alloc_two, 4) : NULL;
+    CG_TEST_ASSERT(runner, alloc_one != NULL && assign_one != NULL && alloc_two != NULL &&
+                               assign_two != NULL);
+    cg_ir_stmt_t *body[2] = {assign_one, assign_two};
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
+
+    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    CG_TEST_ASSERT(runner, solution != NULL);
+    const cg_pt_node_t *node_p = var_node(solution, var_p);
+    const cg_pt_node_t *node_q = var_node(solution, var_q);
+    CG_TEST_ASSERT(runner, node_p != NULL && node_q != NULL && node_p->point_to_count == 1 &&
+                               node_q->point_to_count == 1);
+    /* The two allocation sites produce distinct heap objects. */
+    CG_TEST_ASSERT(runner, node_p->points_to[0] != node_q->points_to[0]);
+    const cg_pt_node_t *heap_p = &solution->nodes[node_p->points_to[0]];
+    const cg_pt_node_t *heap_q = &solution->nodes[node_q->points_to[0]];
+    CG_TEST_ASSERT(runner, heap_p->kind == CG_PT_NODE_OBJECT &&
+                               heap_p->object_kind == CG_PT_OBJECT_HEAP &&
+                               heap_p->allocation == alloc_one && heap_p->name != NULL &&
+                               strcmp(heap_p->name, "malloc") == 0);
+    CG_TEST_ASSERT(runner,
+                   heap_q->object_kind == CG_PT_OBJECT_HEAP && heap_q->allocation == alloc_two);
+    /* Disjoint points-to sets: no may-alias between the two pointers. */
+    CG_TEST_ASSERT(runner, !cg_pt_may_alias(solution, var_p, var_q));
+
+    cg_pt_solution_free(solution);
+    env_free(&env);
+    return 0;
+}
+
 /* UNKNOWN expressions yield unknown objects; NULL yields no constraint. */
 static int test_unknown_expression_and_null(cg_test_runner_t *runner) {
     pt_env_t env;
@@ -617,7 +677,7 @@ static int test_unresolvable_store_target(cg_test_runner_t *runner) {
 /* --- Field sensitivity --- */
 
 /* Two fields of one struct stay disjoint: the precision field sensitivity
- * adds over the coarse Task-10 folding. */
+ * adds over the coarse folding. */
 static int test_field_sensitivity_distinct_fields(cg_test_runner_t *runner) {
     pt_env_t env;
     CG_TEST_ASSERT(runner, env_init(&env));
@@ -1127,6 +1187,7 @@ int main(void) {
     CG_TEST_RUN(&runner, test_address_of_and_copy_chain);
     CG_TEST_RUN(&runner, test_store_and_load_through_pointer);
     CG_TEST_RUN(&runner, test_unknown_call_result);
+    CG_TEST_RUN(&runner, test_allocator_call_heap_objects);
     CG_TEST_RUN(&runner, test_unknown_expression_and_null);
     CG_TEST_RUN(&runner, test_unknown_store_value);
     CG_TEST_RUN(&runner, test_decl_initializer_and_params);

@@ -95,8 +95,7 @@ typedef struct cg_call_graph {
  * module function when the names match and otherwise produces an external
  * edge; any other callee produces an unresolved edge. Calls hidden inside
  * CG_IR_STMT_UNKNOWN / CG_IR_EXPR_UNKNOWN nodes are not visible at this
- * layer and are conservatively ignored here; library models handle them in
- * a later phase.
+ * layer and are conservatively ignored here; library models handle them.
  *
  * Returns NULL when `module` is NULL, a CFG does not belong to the module,
  * a function has duplicate CFGs, or memory allocation fails.
@@ -199,11 +198,15 @@ void cg_df_solution_free(cg_df_solution_t *solution);
  * the points-to sets until nothing changes.
  *
  * Memory is modeled as abstract objects: stack slots for address-taken
- * variables, static storage for string literals, struct-field slots, and
- * explicit unknowns for pointer values the analysis cannot classify (call
- * results, integer constants, CG_IR_EXPR_UNKNOWN nodes, ...). Unclassifiable
- * values all contribute one shared CG_PT_OBJECT_UNKNOWN object per solution
- * instead of being dropped, so may-alias queries stay conservative.
+ * variables, heap objects for modeled allocations, static storage for string
+ * literals, struct-field slots, and explicit unknowns for pointer values the
+ * analysis cannot classify (other call results, integer constants,
+ * CG_IR_EXPR_UNKNOWN nodes, ...). A call to a recognized allocation primitive
+ * (cguard/ownership.h) in value position contributes a distinct
+ * CG_PT_OBJECT_HEAP object per call site instead of an unknown; the remaining
+ * unclassifiable values all contribute one shared CG_PT_OBJECT_UNKNOWN object
+ * per solution instead of being dropped, so may-alias queries stay
+ * conservative.
  *
  * cg_pt_solve is flow-insensitive: points-to sets only grow (there are no
  * kills: `*p = NULL` contributes nothing), and because the domain is finite
@@ -221,13 +224,14 @@ void cg_df_solution_free(cg_df_solution_t *solution);
 #define CG_PT_NO_INDEX ((size_t)-1)
 
 /*
- * Kinds of abstract memory object. CG_PT_OBJECT_HEAP is reserved for the
- * resource-modeling phase and is not produced yet.
+ * Kinds of abstract memory object.
  */
 typedef enum cg_pt_object_kind {
     /* Stack object of an address-taken parameter or local variable. */
     CG_PT_OBJECT_STACK = 0,
-    /* Heap object; emitted by resource modeling in a later phase. */
+    /* Heap object of a modeled allocation: one per allocation call site of
+     * a recognized allocation primitive (cguard/ownership.h), carrying the
+     * borrowed allocation call in `allocation`. */
     CG_PT_OBJECT_HEAP,
     /* Static-storage object: string literals for now, globals later. */
     CG_PT_OBJECT_GLOBAL,
@@ -263,8 +267,14 @@ typedef struct cg_pt_node {
     /* Borrowed function the variable belongs to; NULL when unbound. */
     const cg_ir_function_t *function;
     /* Borrowed diagnostic label (variable or object name). Field objects
-     * borrow the field name from the base type when available, else NULL. */
+     * borrow the field name from the base type when available, else NULL.
+     * Heap objects of modeled allocations borrow the allocator name. */
     const char *name;
+    /* Borrowed allocation call expression for CG_PT_OBJECT_HEAP nodes
+     * produced by modeled allocator calls (cguard/ownership.h); NULL
+     * otherwise. The resource model keys abstract resource identities by
+     * this call. */
+    const cg_ir_expr_t *allocation;
     /* Only meaningful when object_kind == CG_PT_OBJECT_FIELD: the object
      * node holding the field, and the field's index within its type. Both
      * are CG_PT_NO_INDEX otherwise. */
@@ -354,11 +364,14 @@ typedef struct cg_pt_solution {
 /*
  * Builds and solves the points-to constraints of `module`.
  *
- * Known limitations, addressed by later phases:
- *  - No interprocedural flow: parameters start empty and call results are
- *    unknown objects (function summaries come in Phase 7).
+ * Known limitations, addressed by later work:
+ *  - No interprocedural flow: parameters start empty, and call results are
+ *    unknown objects except for modeled allocations (function summaries
+ *    connect them).
+ *  - Release/replacement modeling requires program order: this engine does
+ *    not resolve free/realloc effects (cg_pt_solve_flow does).
  *  - Constructs hidden in CG_IR_STMT_UNKNOWN / CG_IR_EXPR_UNKNOWN nodes are
- *    invisible to constraint generation (library models come in Phase 8);
+ *    invisible to constraint generation (library models cover them);
  *    unknown expressions in value position still yield unknown objects.
  *  - Stores through unresolvable pointer expressions (`*f() = v`) are
  *    ignored.
@@ -400,6 +413,36 @@ typedef struct cg_pt_set {
 } cg_pt_set_t;
 
 /*
+ * The modeled pointer operations whose effects on objects the flow-sensitive
+ * engine resolves: `free` may release an object, and `realloc` may replace
+ * an object (the old allocation's lifetime transfers to the new one).
+ */
+typedef enum cg_pt_effect_kind {
+    /* The operation may have released the object (free). */
+    CG_PT_EFFECT_FREE = 0,
+    /* The operation may have replaced the object (realloc). */
+    CG_PT_EFFECT_REPLACE,
+} cg_pt_effect_kind_t;
+
+/*
+ * A resolved effect of a modeled pointer operation: `object` is the object
+ * the operation may have acted upon (freed or replaced) at some program
+ * point. Effects accumulate monotonically over the solve (may semantics):
+ * an effect names one possible action on one object, not a per-path proof.
+ */
+typedef struct cg_pt_effect {
+    cg_pt_effect_kind_t kind;
+    /* Object acted upon: freed or replaced. */
+    size_t object;
+    /* Replacement: heap object of the new allocation; CG_PT_NO_INDEX for
+     * frees and for replacements whose result is not modeled (an allocator
+     * call outside value position has no heap object of its own). */
+    size_t result_object;
+    /* Source-location span of the operation site. */
+    cg_ir_span_t site;
+} cg_pt_effect_t;
+
+/*
  * Flow-sensitive points-to analysis over per-function CFGs.
  *
  * Each block's OUT state applies its statements' constraints in order with
@@ -408,6 +451,12 @@ typedef struct cg_pt_set {
  * worklist iterates to a least fixed point. Reassignments on different
  * paths stay separated, loops merge at the loop header, and a load only
  * sees stores that precede it on the paths reaching it.
+ *
+ * Modeled free/realloc operations are resolved during the transfer: the
+ * block's running state at the operation's position gives the objects the
+ * operation may have acted upon, recorded as effects on the solution. This
+ * ordering is what makes release modeling precise — a free only sees the
+ * pointers allocated before it on the paths reaching it.
  *
  * The node space matches cg_pt_solve (same generation rules, field objects
  * included); field slots are created on demand while solving. Structural
@@ -418,7 +467,10 @@ typedef struct cg_pt_set {
  * Known limitations: the boundaries shared with cg_pt_solve above (no
  * interprocedural flow, UNKNOWN-hidden constructs, indeterminate values
  * start empty), plus: functions whose CFG entry is NULL get variable nodes
- * but no block states, and queries over them report unknown.
+ * but no block states, and queries over them report unknown; effects name
+ * may-actions over merged paths (a resource released on one path and live
+ * on another appears acted upon), and per-path resource states come with
+ * ownership inference.
  *
  * Each function is analyzed in isolation: stores into objects shared across
  * functions (string-literal globals, the unknown object) are not propagated
@@ -460,6 +512,12 @@ typedef struct cg_pt_flow_solution {
     size_t state_slot_count;
     /* Number of block transfers applied. */
     size_t iterations;
+    /* Resolved effects of the modeled free/realloc operations, in
+     * first-recorded order and deduplicated by operation and object. An
+     * effect names an object an operation may have acted upon at some
+     * program point; effects accumulate monotonically over the solve. */
+    cg_pt_effect_t *effects;
+    size_t effect_count;
 } cg_pt_flow_solution_t;
 
 cg_pt_flow_solution_t *cg_pt_solve_flow(const cg_ir_module_t *module, const cg_cfg_t *const *cfgs,

@@ -98,11 +98,14 @@ static bool cg_pt_scan_stmt(cg_pt_scan_t *scan, const cg_ir_stmt_t *stmt) {
         if (stmt->as.assign.target == NULL || stmt->as.assign.value == NULL) {
             return true;
         }
-        if (!cg_pt_emit_assign(scan, stmt->as.assign.target, stmt->as.assign.value, stmt->span)) {
+        /* Collect (recording modeled operations) before emitting the
+         * statement's constraints: the operations apply to the state its
+         * assignments have not yet replaced. */
+        if (!cg_pt_collect_expr(scan, stmt->as.assign.target) ||
+            !cg_pt_collect_expr(scan, stmt->as.assign.value)) {
             return false;
         }
-        return cg_pt_collect_expr(scan, stmt->as.assign.target) &&
-               cg_pt_collect_expr(scan, stmt->as.assign.value);
+        return cg_pt_emit_assign(scan, stmt->as.assign.target, stmt->as.assign.value, stmt->span);
     }
     case CG_IR_STMT_EXPR:
         return cg_pt_collect_expr(scan, stmt->as.expr_stmt.expr);
@@ -507,10 +510,15 @@ cg_pt_solution_t *cg_pt_solve(const cg_ir_module_t *module) {
     bool solved = built && cg_pt_build_readers(&solver) && cg_pt_run_solver(&solver) && !solver.oom;
 
     cg_pt_free_solver(&solver);
-    /* The builder owns the collected field-index list; the solution does
+    /* The builder owns the collected field-index list, the modeled
+     * pointer-operation events, and the heap-site table; the solution does
      * not outlive the builder's bookkeeping. */
     free(builder.field_indices);
     builder.field_indices = NULL;
+    free(builder.events);
+    builder.events = NULL;
+    free(builder.heap_sites);
+    builder.heap_sites = NULL;
     if (!solved) {
         cg_pt_solution_free(solution);
         return NULL;

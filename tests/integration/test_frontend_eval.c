@@ -123,7 +123,7 @@ static int test_eval_complex_types(cg_test_runner_t *runner) {
     /*
      * Note: typedef-wrapped function pointer `cg_cmp_fn` has CXType_Typedef rather than
      * CXType_Pointer without canonicalization, whereas direct `int (*direct_cb)(int)` has
-     * CXType_Pointer. This observed libclang behavior is documented in docs/frontend.md.
+     * CXType_Pointer. This is the observed libclang behavior.
      */
     static const expected_eval_sym_t expected[] = {
         {"node_next", CG_SYMBOL_FUNCTION, false, 20, "cg_node_t *", "eval_complex.c"},

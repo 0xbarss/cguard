@@ -27,14 +27,21 @@
  * switch cases live in separate blocks (the CFG layer places them), so every
  * pointer operation is generated exactly once.
  *
+ * Modeled pointer operations (free, realloc replacement) are recorded as
+ * events during generation and resolved during the transfer: the running
+ * state at an event's position gives the objects it may have acted upon,
+ * recorded as monotonically accumulating effects on the solution (see
+ * cg_pt_effect_t). Effects do not feed the points-to lattice, so they leave
+ * the fixed point untouched.
+ *
  * Scope: each function is analyzed in isolation. Abstract objects shared
  * across functions (string-literal globals, the unknown object) carry
  * per-function state: a function's stores into a shared object are not
  * propagated to other functions. That is sound within the documented
  * no-interprocedural-flow boundary (parameters start empty, so no function
  * receives another's pointers), and the flow-insensitive solution (cg_pt_solve)
- * remains the module-wide conservative view; cross-function propagation comes
- * with the Phase 7 summaries.
+ * remains the module-wide conservative view; cross-function propagation
+ * arrives with interprocedural summaries.
  *
  * Iteration safety: the node array never reallocs while solving (field-slot
  * capacity is reserved up front, as in points_to.c); state slot arrays are
@@ -43,8 +50,8 @@
  */
 
 /* Per-function solve state: the borrowed CFG, CSR predecessor lists over
- * flat block indices, and each block's constraint range in the flat
- * constraint list. */
+ * flat block indices, each block's constraint range in the flat constraint
+ * list, and each block's range in the builder's modeled-operation events. */
 typedef struct cg_pt_flow_function {
     const cg_cfg_t *cfg;
     /* Offset of this function's blocks in the flat block indexing. */
@@ -54,7 +61,15 @@ typedef struct cg_pt_flow_function {
     size_t *pred_items;
     /* [block_count + 1] offsets into the solution's constraint list. */
     size_t *constraint_offsets;
+    /* [block_count + 1] offsets into the builder's event list. */
+    size_t *event_offsets;
 } cg_pt_flow_function_t;
+
+/* One recorded (event, object) pair: the deduplication key for effects. */
+typedef struct cg_pt_effect_key {
+    size_t event;
+    size_t object;
+} cg_pt_effect_key_t;
 
 typedef struct cg_pt_flow_solver {
     cg_pt_flow_solution_t *solution;
@@ -67,11 +82,17 @@ typedef struct cg_pt_flow_solver {
     /* Sets allocated per state: the node count at setup plus the reserved
      * field-slot capacity (field slots appear while solving). */
     size_t slot_count;
-    /* Reused scratch states: block entry, candidate block exit, and the
-     * current value contribution. */
+    /* Reused scratch states: block entry, candidate block exit, the current
+     * value contribution, and a modeled operation's contribution. */
     cg_pt_set_t *in_state;
     cg_pt_set_t *out_state;
     cg_pt_set_t *value_scratch;
+    cg_pt_set_t *event_scratch;
+    /* Effect deduplication keys, grown in lockstep with the solution's
+     * effect list (one capacity counter covers both). */
+    cg_pt_effect_key_t *effect_keys;
+    size_t effect_key_count;
+    size_t effect_capacity;
     /* FIFO worklist of (function, block) pairs. */
     size_t *queue_function;
     size_t *queue_block;
@@ -212,11 +233,14 @@ static bool cg_pt_flow_emit_block_stmt(cg_pt_scan_t *scan, const cg_ir_stmt_t *s
         if (stmt->as.assign.target == NULL || stmt->as.assign.value == NULL) {
             return true;
         }
-        if (!cg_pt_emit_assign(scan, stmt->as.assign.target, stmt->as.assign.value, stmt->span)) {
+        /* Collect (recording modeled operations) before emitting the
+         * statement's constraints: the operations apply to the state its
+         * assignments have not yet replaced. */
+        if (!cg_pt_collect_expr(scan, stmt->as.assign.target) ||
+            !cg_pt_collect_expr(scan, stmt->as.assign.value)) {
             return false;
         }
-        return cg_pt_collect_expr(scan, stmt->as.assign.target) &&
-               cg_pt_collect_expr(scan, stmt->as.assign.value);
+        return cg_pt_emit_assign(scan, stmt->as.assign.target, stmt->as.assign.value, stmt->span);
     }
     case CG_IR_STMT_EXPR:
         return cg_pt_collect_expr(scan, stmt->as.expr_stmt.expr);
@@ -268,6 +292,11 @@ static bool cg_pt_flow_generate(cg_pt_flow_solver_t *solver, size_t function_ind
         solver->oom = true;
         return false;
     }
+    flow_func->event_offsets = (size_t *)calloc(block_count + 1, sizeof(*flow_func->event_offsets));
+    if (flow_func->event_offsets == NULL) {
+        solver->oom = true;
+        return false;
+    }
     if (cfg == NULL) {
         return true;
     }
@@ -276,6 +305,7 @@ static bool cg_pt_flow_generate(cg_pt_flow_solver_t *solver, size_t function_ind
     scan.builder = solver->builder;
     scan.function = function;
     flow_func->constraint_offsets[0] = solution->base.constraint_count;
+    flow_func->event_offsets[0] = solver->builder->event_count;
     for (size_t block = 0; block < block_count && !solver->builder->oom; block++) {
         cg_ir_stmt_t *const *stmts = cfg->blocks[block].stmts;
         for (size_t idx = 0; idx < cfg->blocks[block].stmt_count && !solver->builder->oom; idx++) {
@@ -284,6 +314,7 @@ static bool cg_pt_flow_generate(cg_pt_flow_solver_t *solver, size_t function_ind
             }
         }
         flow_func->constraint_offsets[block + 1] = solution->base.constraint_count;
+        flow_func->event_offsets[block + 1] = solver->builder->event_count;
     }
     return !solver->builder->oom;
 }
@@ -519,6 +550,148 @@ static bool cg_pt_flow_apply(cg_pt_flow_solver_t *solver, cg_pt_set_t *state,
     return true;
 }
 
+/* The new allocation of a replacement event: the call's heap object when it
+ * was classified as a value (a call outside value position has none).
+ * Generation may classify the call after the event is recorded, so the
+ * lookup happens at use time. */
+static size_t cg_pt_flow_event_result(cg_pt_flow_solver_t *solver, const cg_ir_expr_t *call) {
+    for (size_t idx = 0; idx < solver->builder->heap_site_count; idx++) {
+        if (solver->builder->heap_sites[idx].call == call) {
+            return solver->builder->heap_sites[idx].node;
+        }
+    }
+    return CG_PT_NO_INDEX;
+}
+
+/* Records one effect (operation -> object), deduplicated by event and
+ * object: a block's re-transfer must not duplicate facts. */
+static bool cg_pt_flow_record_effect(cg_pt_flow_solver_t *solver, size_t event_index,
+                                     const cg_pt_event_t *event, size_t object) {
+    for (size_t idx = 0; idx < solver->effect_key_count; idx++) {
+        if (solver->effect_keys[idx].event == event_index &&
+            solver->effect_keys[idx].object == object) {
+            return true;
+        }
+    }
+    cg_pt_flow_solution_t *solution = solver->solution;
+    if (solution->effect_count == solver->effect_capacity) {
+        size_t new_capacity = solver->effect_capacity == 0 ? 4 : solver->effect_capacity * 2;
+        cg_pt_effect_t *grown_effects =
+            (cg_pt_effect_t *)realloc(solution->effects, new_capacity * sizeof(*grown_effects));
+        if (grown_effects == NULL) {
+            solver->oom = true;
+            return false;
+        }
+        solution->effects = grown_effects;
+        cg_pt_effect_key_t *grown_keys =
+            (cg_pt_effect_key_t *)realloc(solver->effect_keys, new_capacity * sizeof(*grown_keys));
+        if (grown_keys == NULL) {
+            solver->oom = true;
+            return false;
+        }
+        solver->effect_keys = grown_keys;
+        solver->effect_capacity = new_capacity;
+    }
+    /* realloc does not zero the new slot: initialize every field. */
+    cg_pt_effect_t *effect = &solution->effects[solution->effect_count];
+    effect->kind = event->kind == CG_PT_EVENT_FREE ? CG_PT_EFFECT_FREE : CG_PT_EFFECT_REPLACE;
+    effect->object = object;
+    effect->result_object = event->kind == CG_PT_EVENT_FREE
+                                ? CG_PT_NO_INDEX
+                                : cg_pt_flow_event_result(solver, event->call);
+    effect->site = event->site;
+    solution->effect_count++;
+    solver->effect_keys[solution->effect_count - 1] = (cg_pt_effect_key_t){event_index, object};
+    solver->effect_key_count = solution->effect_count;
+    return true;
+}
+
+/*
+ * Resolves one modeled operation against the block's running state: the
+ * objects its value source contributes are the objects it may have acted
+ * upon at this point; record one effect per object. The value source is
+ * lowered into a probe constraint so the contribution shares the constraint
+ * evaluation path.
+ */
+static bool cg_pt_flow_apply_event(cg_pt_flow_solver_t *solver, size_t event_index) {
+    const cg_pt_event_t *event = &solver->builder->events[event_index];
+    cg_pt_constraint_t probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.kind = CG_PT_CONST_ASSIGN;
+    switch (event->value.kind) {
+    case CG_PT_VALUE_SOURCE_NONE:
+        /* Acts on nothing (an operation without a usable argument). */
+        return true;
+    case CG_PT_VALUE_SOURCE_NODE:
+        probe.value = CG_PT_VALUE_NODE;
+        probe.operand = event->value.node;
+        break;
+    case CG_PT_VALUE_SOURCE_OBJECT:
+        probe.value = CG_PT_VALUE_OBJECT;
+        probe.object = event->value.object;
+        break;
+    case CG_PT_VALUE_SOURCE_LOAD:
+        probe.value = CG_PT_VALUE_LOAD;
+        probe.operand = event->value.node;
+        break;
+    case CG_PT_VALUE_SOURCE_FIELD_LOAD:
+        probe.value = CG_PT_VALUE_FIELD_LOAD;
+        probe.operand = event->value.node;
+        probe.field_index = event->value.field_index;
+        break;
+    case CG_PT_VALUE_SOURCE_FIELD_ADDR:
+        probe.value = CG_PT_VALUE_FIELD_ADDR;
+        probe.operand = event->value.node;
+        probe.field_index = event->value.field_index;
+        break;
+    }
+    cg_pt_flow_set_clear(solver->event_scratch);
+    if (!cg_pt_flow_contribute(solver, solver->out_state, &probe, probe.field_index,
+                               solver->event_scratch)) {
+        return false;
+    }
+    for (size_t idx = 0; idx < solver->event_scratch->count; idx++) {
+        if (!cg_pt_flow_record_effect(solver, event_index, event,
+                                      solver->event_scratch->items[idx])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Applies one block's constraints and modeled operations in order: an event
+ * applies at its constraint-stream position, after all constraints with a
+ * lower index. The running state is the block's candidate OUT state, so an
+ * operation only sees the pointers its position actually holds.
+ */
+static bool cg_pt_flow_apply_block(cg_pt_flow_solver_t *solver,
+                                   const cg_pt_flow_function_t *flow_func, size_t block) {
+    cg_pt_flow_solution_t *solution = solver->solution;
+    size_t event = flow_func->event_offsets[block];
+    size_t event_end = flow_func->event_offsets[block + 1];
+    for (size_t idx = flow_func->constraint_offsets[block];
+         idx < flow_func->constraint_offsets[block + 1]; idx++) {
+        while (event < event_end && solver->builder->events[event].mark <= idx) {
+            if (!cg_pt_flow_apply_event(solver, event)) {
+                return false;
+            }
+            event++;
+        }
+        if (!cg_pt_flow_apply(solver, solver->out_state, &solution->base.constraints[idx])) {
+            return false;
+        }
+    }
+    /* Events recorded after the block's last constraint. */
+    while (event < event_end) {
+        if (!cg_pt_flow_apply_event(solver, event)) {
+            return false;
+        }
+        event++;
+    }
+    return true;
+}
+
 /* Merges the predecessors' OUT states into the entry scratch state. */
 static bool cg_pt_flow_merge_in(cg_pt_flow_solver_t *solver, size_t function_index, size_t block) {
     for (size_t idx = 0; idx < solver->slot_count; idx++) {
@@ -544,7 +717,6 @@ static bool cg_pt_flow_merge_in(cg_pt_flow_solver_t *solver, size_t function_ind
 }
 
 static bool cg_pt_flow_transfer(cg_pt_flow_solver_t *solver, size_t function_index, size_t block) {
-    cg_pt_flow_solution_t *solution = solver->solution;
     if (!cg_pt_flow_merge_in(solver, function_index, block)) {
         return false;
     }
@@ -554,11 +726,8 @@ static bool cg_pt_flow_transfer(cg_pt_flow_solver_t *solver, size_t function_ind
         }
     }
     const cg_pt_flow_function_t *flow_func = &solver->functions[function_index];
-    for (size_t idx = flow_func->constraint_offsets[block];
-         idx < flow_func->constraint_offsets[block + 1]; idx++) {
-        if (!cg_pt_flow_apply(solver, solver->out_state, &solution->base.constraints[idx])) {
-            return false;
-        }
+    if (!cg_pt_flow_apply_block(solver, flow_func, block)) {
+        return false;
     }
     solver->solution->iterations++;
     bool changed = false;
@@ -722,6 +891,7 @@ static void cg_pt_flow_free_solver(cg_pt_flow_solver_t *solver, size_t function_
             free(flow_func->pred_offsets);
             free(flow_func->pred_items);
             free(flow_func->constraint_offsets);
+            free(flow_func->event_offsets);
         }
         free(solver->functions);
         solver->functions = NULL;
@@ -745,6 +915,15 @@ static void cg_pt_flow_free_solver(cg_pt_flow_solver_t *solver, size_t function_
         free(solver->value_scratch);
         solver->value_scratch = NULL;
     }
+    if (solver->event_scratch != NULL) {
+        cg_pt_flow_set_free(solver->event_scratch);
+        free(solver->event_scratch);
+        solver->event_scratch = NULL;
+    }
+    /* The solution owns the effect list; the solver owns the dedup keys
+     * grown alongside it. */
+    free(solver->effect_keys);
+    solver->effect_keys = NULL;
     free(solver->queue_function);
     solver->queue_function = NULL;
     free(solver->queue_block);
@@ -754,9 +933,9 @@ static void cg_pt_flow_free_solver(cg_pt_flow_solver_t *solver, size_t function_
 }
 
 /*
- * Pre-solve phases: flat block offsets, constraint generation, field-slot
+ * Pre-solve steps: flat block offsets, constraint generation, field-slot
  * capacity reservation, predecessor lists, OUT states, and the scratch
- * states. Returns false when any phase failed (the oom flags carry the
+ * states. Returns false when any step failed (the oom flags carry the
  * detail).
  */
 static bool cg_pt_flow_prepare(cg_pt_flow_solver_t *solver) {
@@ -799,8 +978,10 @@ static bool cg_pt_flow_prepare(cg_pt_flow_solver_t *solver) {
     solver->out_state = (cg_pt_set_t *)calloc(solver->slot_count > 0 ? solver->slot_count : 1,
                                               sizeof(*solver->out_state));
     solver->value_scratch = (cg_pt_set_t *)calloc(1, sizeof(*solver->value_scratch));
+    solver->event_scratch = (cg_pt_set_t *)calloc(1, sizeof(*solver->event_scratch));
     solved = solved && solver->in_queue != NULL && solver->in_state != NULL &&
-             solver->out_state != NULL && solver->value_scratch != NULL;
+             solver->out_state != NULL && solver->value_scratch != NULL &&
+             solver->event_scratch != NULL;
     return solved;
 }
 
@@ -860,6 +1041,10 @@ cg_pt_flow_solution_t *cg_pt_solve_flow(const cg_ir_module_t *module, const cg_c
     cg_pt_flow_free_solver(&solver, function_count);
     free(builder.field_indices);
     builder.field_indices = NULL;
+    free(builder.events);
+    builder.events = NULL;
+    free(builder.heap_sites);
+    builder.heap_sites = NULL;
     if (!solved) {
         cg_pt_flow_solution_free(solution);
         return NULL;
@@ -889,6 +1074,8 @@ void cg_pt_flow_solution_free(cg_pt_flow_solution_t *solution) {
     }
     free(solution->base.nodes);
     free(solution->base.constraints);
+    free(solution->effects);
+    solution->effects = NULL;
     free(solution);
 }
 
