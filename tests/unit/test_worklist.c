@@ -143,6 +143,54 @@ static cg_cfg_t *make_loop(void) {
     return cfg;
 }
 
+/* Self-looping block: 0 -> 1; 1 -> 1; 1 -> 2 (exit). */
+static cg_cfg_t *make_self_loop(void) {
+    synth_builder_t builder;
+    if (!synth_init(&builder, 3)) {
+        return NULL;
+    }
+    bool built_ok = synth_edge(&builder, 0, 1, CG_CFG_EDGE_UNCOND) &&
+                    synth_edge(&builder, 1, 1, CG_CFG_EDGE_UNCOND) &&
+                    synth_edge(&builder, 1, 2, CG_CFG_EDGE_UNCOND);
+    if (built_ok) {
+        builder.cfg.blocks[0].is_entry = true;
+        builder.cfg.blocks[2].is_exit = true;
+    }
+    cg_cfg_t *cfg = built_ok ? synth_publish(&builder) : NULL;
+    if (cfg == NULL) {
+        synth_discard(&builder);
+    }
+    return cfg;
+}
+
+/* Nested loops: 0 -> 1 (outer header); 1 -TRUE-> 2 (outer body);
+ * 1 -FALSE-> 6 (exit); 2 -> 3 (inner header); 3 -TRUE-> 4 (inner body);
+ * 3 -FALSE-> 5 (inner exit); 4 -> 3 (inner back edge); 5 -> 1 (outer back
+ * edge). Entry 0, exit 6. */
+static cg_cfg_t *make_nested_loops(void) {
+    synth_builder_t builder;
+    if (!synth_init(&builder, 7)) {
+        return NULL;
+    }
+    bool built_ok = synth_edge(&builder, 0, 1, CG_CFG_EDGE_UNCOND) &&
+                    synth_edge(&builder, 1, 2, CG_CFG_EDGE_TRUE) &&
+                    synth_edge(&builder, 1, 6, CG_CFG_EDGE_FALSE) &&
+                    synth_edge(&builder, 2, 3, CG_CFG_EDGE_UNCOND) &&
+                    synth_edge(&builder, 3, 4, CG_CFG_EDGE_TRUE) &&
+                    synth_edge(&builder, 3, 5, CG_CFG_EDGE_FALSE) &&
+                    synth_edge(&builder, 4, 3, CG_CFG_EDGE_UNCOND) &&
+                    synth_edge(&builder, 5, 1, CG_CFG_EDGE_UNCOND);
+    if (built_ok) {
+        builder.cfg.blocks[0].is_entry = true;
+        builder.cfg.blocks[6].is_exit = true;
+    }
+    cg_cfg_t *cfg = built_ok ? synth_publish(&builder) : NULL;
+    if (cfg == NULL) {
+        synth_discard(&builder);
+    }
+    return cfg;
+}
+
 /* --- Bitmask lattice helpers --- */
 
 static bool mask_init(void *state, void *user) {
@@ -184,6 +232,51 @@ static uint64_t state_mask(const cg_df_solution_t *solution, size_t block_idx) {
     memcpy(&mask, (const char *)solution->states + (block_idx * solution->state_size),
            sizeof(mask));
     return mask;
+}
+
+/* --- Meet (top-initialized) lattice helpers --- */
+
+/* Top of the two-bit universe: every bit present. */
+#define MEET_TOP ((uint64_t)0x3)
+
+static bool meet_init(void *state, void *user) {
+    (void)user;
+    uint64_t top = MEET_TOP;
+    memcpy(state, &top, sizeof(top));
+    return true;
+}
+
+/* The body block (index 2) kills bit 1; every other block preserves its
+ * input state unchanged. */
+static void meet_transfer(const void *in_state, void *out_state, const cg_cfg_block_t *block,
+                          void *user) {
+    (void)user;
+    uint64_t mask;
+    memcpy(&mask, in_state, sizeof(mask));
+    if (block->index == 2) {
+        mask &= ~(uint64_t)0x2;
+    }
+    memcpy(out_state, &mask, sizeof(mask));
+}
+
+static bool meet_merge(void *dst_state, const void *src_state, void *user) {
+    (void)user;
+    uint64_t dst_mask;
+    uint64_t src_mask;
+    memcpy(&dst_mask, dst_state, sizeof(dst_mask));
+    memcpy(&src_mask, src_state, sizeof(src_mask));
+    uint64_t merged = dst_mask & src_mask;
+    memcpy(dst_state, &merged, sizeof(merged));
+    return merged != dst_mask;
+}
+
+static void fill_meet_analysis(cg_df_analysis_t *analysis) {
+    memset(analysis, 0, sizeof(*analysis));
+    analysis->direction = CG_DF_FORWARD;
+    analysis->state_size = sizeof(uint64_t);
+    analysis->init = meet_init;
+    analysis->transfer = meet_transfer;
+    analysis->merge = meet_merge;
 }
 
 /* --- Walk tests --- */
@@ -443,6 +536,96 @@ static int test_solve_max_steps_cap(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* Cyclic fixed points terminate deterministically: a self-looping block
+ * converges, two runs agree exactly, and the loop's own bit joins the
+ * input side at the header. */
+static int test_solve_self_loop(cg_test_runner_t *runner) {
+    cg_cfg_t *cfg = make_self_loop();
+    cg_df_analysis_t analysis;
+    fill_analysis(&analysis, CG_DF_FORWARD);
+    bool cfg_ok = cfg != NULL;
+
+    cg_df_solution_t *first = cfg_ok ? cg_df_solve(cfg, &analysis) : NULL;
+    cg_df_solution_t *second = cfg_ok ? cg_df_solve(cfg, &analysis) : NULL;
+    bool converged = first != NULL && first->converged && second != NULL && second->converged;
+    bool identical = converged && first->iterations == second->iterations;
+    for (size_t block = 0; block < cfg->block_count && identical; block++) {
+        identical = state_mask(first, block) == state_mask(second, block);
+    }
+    /* The self-loop feeds block 1's own bit back into its input. */
+    bool masks_ok = identical && state_mask(first, 0) == 0x1 && state_mask(first, 1) == 0x3 &&
+                    state_mask(first, 2) == 0x7;
+    cg_df_solution_free(second);
+    cg_df_solution_free(first);
+    cg_cfg_free(cfg);
+
+    CG_TEST_ASSERT(runner, cfg_ok);
+    CG_TEST_ASSERT(runner, converged);
+    CG_TEST_ASSERT(runner, identical);
+    CG_TEST_ASSERT(runner, masks_ok);
+    return 0;
+}
+
+/* Nested loops converge to the same states on every run, and every block's
+ * bit reaches the exit: the back edges feed the headers, so no block is cut
+ * off from the exit by the loop structure. */
+static int test_solve_nested_loops_deterministic(cg_test_runner_t *runner) {
+    cg_cfg_t *cfg = make_nested_loops();
+    cg_df_analysis_t analysis;
+    fill_analysis(&analysis, CG_DF_FORWARD);
+    bool cfg_ok = cfg != NULL;
+
+    cg_df_solution_t *first = cfg_ok ? cg_df_solve(cfg, &analysis) : NULL;
+    cg_df_solution_t *second = cfg_ok ? cg_df_solve(cfg, &analysis) : NULL;
+    bool converged = first != NULL && first->converged && second != NULL && second->converged;
+    bool identical = converged && first->iterations == second->iterations;
+    for (size_t block = 0; block < cfg->block_count && identical; block++) {
+        identical = state_mask(first, block) == state_mask(second, block);
+    }
+    bool masks_ok = identical && state_mask(first, 0) == 0x1 && state_mask(first, 6) == 0x7F;
+    cg_df_solution_free(second);
+    cg_df_solution_free(first);
+    cg_cfg_free(cfg);
+
+    CG_TEST_ASSERT(runner, cfg_ok);
+    CG_TEST_ASSERT(runner, converged);
+    CG_TEST_ASSERT(runner, identical);
+    CG_TEST_ASSERT(runner, masks_ok);
+    return 0;
+}
+
+/* A top-initialized meet analysis over the loop: the body kills bit 1, and
+ * the meet at the header's back-edge join removes it there — a bit survives
+ * only where every incoming path preserves it. The first processing pass
+ * propagates even where transfers preserve the initial state; without it a
+ * meet analysis never refines its successors and every block stays at top. */
+static int test_solve_meet_merge_loop(cg_test_runner_t *runner) {
+    cg_cfg_t *cfg = make_loop();
+    cg_df_analysis_t analysis;
+    fill_meet_analysis(&analysis);
+    bool cfg_ok = cfg != NULL;
+
+    cg_df_solution_t *first = cfg_ok ? cg_df_solve(cfg, &analysis) : NULL;
+    cg_df_solution_t *second = cfg_ok ? cg_df_solve(cfg, &analysis) : NULL;
+    bool converged = first != NULL && first->converged && second != NULL && second->converged;
+    /* The entry preserves both bits; the header meets the entry's top with
+     * the back edge's killed state, so bit 1 dies at the header and
+     * everywhere downstream. */
+    bool masks_ok = converged && state_mask(first, 0) == MEET_TOP && state_mask(first, 1) == 0x1 &&
+                    state_mask(first, 2) == 0x1 && state_mask(first, 3) == 0x1;
+    bool identical = converged && state_mask(first, 1) == state_mask(second, 1) &&
+                     state_mask(first, 3) == state_mask(second, 3);
+    cg_df_solution_free(second);
+    cg_df_solution_free(first);
+    cg_cfg_free(cfg);
+
+    CG_TEST_ASSERT(runner, cfg_ok);
+    CG_TEST_ASSERT(runner, converged);
+    CG_TEST_ASSERT(runner, masks_ok);
+    CG_TEST_ASSERT(runner, identical);
+    return 0;
+}
+
 int main(void) {
     cg_test_runner_t runner = {0};
     CG_TEST_RUN(&runner, test_walk_invalid_inputs);
@@ -454,6 +637,9 @@ int main(void) {
     CG_TEST_RUN(&runner, test_solve_backward_loop);
     CG_TEST_RUN(&runner, test_solve_default_merge_and_opaque);
     CG_TEST_RUN(&runner, test_solve_max_steps_cap);
+    CG_TEST_RUN(&runner, test_solve_self_loop);
+    CG_TEST_RUN(&runner, test_solve_nested_loops_deterministic);
+    CG_TEST_RUN(&runner, test_solve_meet_merge_loop);
 
     (void)fprintf(stdout, "unit_worklist: %d/%d passed\n", runner.passed, runner.total);
     return runner.failed == 0 ? 0 : 1;

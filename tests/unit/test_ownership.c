@@ -1009,6 +1009,148 @@ static bool build_determinism_module(cg_ir_module_t **module_out, cg_cfg_t **cfg
 
 /* Repeated runs over equivalent modules produce identical facts, states,
  * and recorded transitions. */
+/* The path-fact lattice join obeys its algebra directly: all-false facts
+ * are the identity, the may-dimensions join with OR, the all-paths
+ * dimensions with AND, and the join is commutative and idempotent. */
+static int test_facts_join_lattice(cg_test_runner_t *runner) {
+    cg_own_facts_t bottom = {false, false, false, false, false};
+    cg_own_facts_t may_release = {true, true, false, false, false};
+    cg_own_facts_t definite_release = {true, true, true, false, false};
+    cg_own_facts_t moved = {true, false, false, true, false};
+
+    cg_own_facts_t identity = may_release;
+    cg_own_facts_join(&identity, &bottom);
+    bool identity_ok = memcmp(&identity, &may_release, sizeof(identity)) == 0;
+
+    cg_own_facts_t or_join = bottom;
+    cg_own_facts_join(&or_join, &may_release);
+    cg_own_facts_join(&or_join, &definite_release);
+    bool or_ok = or_join.allocated && or_join.released && !or_join.released_all;
+
+    /* AND at the all-paths dimension: a path that skipped the release keeps
+     * the merged point from asserting a definite one. */
+    cg_own_facts_t and_join = definite_release;
+    cg_own_facts_join(&and_join, &may_release);
+    bool and_ok = and_join.released && !and_join.released_all;
+    cg_own_facts_t both_definite = definite_release;
+    cg_own_facts_join(&both_definite, &definite_release);
+    bool definite_ok = both_definite.released_all;
+
+    cg_own_facts_t left = may_release;
+    cg_own_facts_t right = moved;
+    cg_own_facts_join(&left, &right);
+    cg_own_facts_t mirrored = moved;
+    cg_own_facts_join(&mirrored, &may_release);
+    bool commutative_ok = memcmp(&left, &mirrored, sizeof(left)) == 0;
+    bool cross_ok = left.allocated && left.released && left.moved && !left.moved_all;
+
+    cg_own_facts_t idempotent = may_release;
+    cg_own_facts_join(&idempotent, &may_release);
+    bool idempotent_ok = memcmp(&idempotent, &may_release, sizeof(idempotent)) == 0;
+
+    CG_TEST_ASSERT(runner, identity_ok);
+    CG_TEST_ASSERT(runner, or_ok);
+    CG_TEST_ASSERT(runner, and_ok);
+    CG_TEST_ASSERT(runner, definite_ok);
+    CG_TEST_ASSERT(runner, commutative_ok);
+    CG_TEST_ASSERT(runner, cross_ok);
+    CG_TEST_ASSERT(runner, idempotent_ok);
+    return 0;
+}
+
+/* `p = malloc(10); while (c) { while (d) { q = malloc(20); if (e) { free(p); } } }`
+ * — nested back edges: the conditional free of `p` reaches the inner header
+ * and the outer exit as POSSIBLY_FREED (the paths that skipped the loop
+ * bodies keep the all-paths dimension clear), while the inner allocation of
+ * `q` propagates outward through the nested back edges as may-allocated,
+ * LIVE at the inner header and the outer exit, never released. */
+static int test_nested_loop_states(cg_test_runner_t *runner) {
+    own_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_c = add_local(&env, func, "c", env.int_type, 2);
+    cg_ir_variable_t *var_d = add_local(&env, func, "d", env.int_type, 2);
+    cg_ir_variable_t *var_e = add_local(&env, func, "e", env.int_type, 2);
+    cg_ir_variable_t *var_p = add_local(&env, func, "p", env.ptr_type, 2);
+    cg_ir_variable_t *var_q = add_local(&env, func, "q", env.ptr_type, 2);
+    CG_TEST_ASSERT(runner, func != NULL && var_c != NULL && var_d != NULL && var_e != NULL &&
+                               var_p != NULL && var_q != NULL);
+
+    cg_ir_expr_t *alloc_p = alloc_call(&env, "malloc", 4);
+    cg_ir_stmt_t *stmt_alloc_p =
+        alloc_p != NULL ? assign(&env, var_ref(&env, var_p, 4), alloc_p, 4) : NULL;
+    cg_ir_expr_t *alloc_q = alloc_call(&env, "malloc", 7);
+    cg_ir_stmt_t *stmt_alloc_q =
+        alloc_q != NULL ? assign(&env, var_ref(&env, var_q, 7), alloc_q, 7) : NULL;
+    cg_ir_stmt_t *stmt_free = free_stmt(&env, var_ref(&env, var_p, 8), 8);
+    cg_ir_stmt_t *free_body[1] = {stmt_free};
+    cg_ir_stmt_t *if_one =
+        stmt_free != NULL && var_e != NULL
+            ? if_stmt(&env, var_ref(&env, var_e, 8), block_of(&env, free_body, 1, 8), NULL, 8)
+            : NULL;
+    cg_ir_stmt_t *inner_body[2] = {stmt_alloc_q, if_one};
+    cg_ir_stmt_t *inner =
+        stmt_alloc_q != NULL && if_one != NULL && var_d != NULL
+            ? while_stmt(&env, var_ref(&env, var_d, 6), block_of(&env, inner_body, 2, 7), 6)
+            : NULL;
+    cg_ir_stmt_t *outer_body[1] = {inner};
+    cg_ir_stmt_t *outer =
+        inner != NULL && var_c != NULL
+            ? while_stmt(&env, var_ref(&env, var_c, 5), block_of(&env, outer_body, 1, 6), 5)
+            : NULL;
+    cg_ir_stmt_t *body[2] = {stmt_alloc_p, outer};
+    CG_TEST_ASSERT(runner, stmt_alloc_p != NULL && stmt_alloc_q != NULL && stmt_free != NULL &&
+                               if_one != NULL && inner != NULL && outer != NULL);
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 4)));
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
+
+    own_chain_t chain;
+    CG_TEST_ASSERT(runner, chain_solve(&env, &chain));
+    cg_own_solution_t *own = chain.ownership;
+    const cg_cfg_t *cfg = chain.points_to->cfgs[0];
+
+    /* Resource identities follow their allocation calls. */
+    size_t res_p = CG_PT_NO_INDEX;
+    size_t res_q = CG_PT_NO_INDEX;
+    for (size_t idx = 0; idx < own->resources->resource_count; idx++) {
+        const cg_resource_t *resource = cg_resource_at(own->resources, idx);
+        if (resource == NULL) {
+            continue;
+        }
+        if (resource->call == alloc_p) {
+            res_p = idx;
+        } else if (resource->call == alloc_q) {
+            res_q = idx;
+        }
+    }
+    CG_TEST_ASSERT(runner, res_p != CG_PT_NO_INDEX && res_q != CG_PT_NO_INDEX);
+
+    size_t inner_header = 0;
+    CG_TEST_ASSERT(runner, find_block(cfg, inner, &inner_header));
+
+    /* The conditional free reaches the inner header through the back edge as
+     * a may-release; the zero-iteration paths keep it from being definite. */
+    CG_TEST_ASSERT(runner,
+                   cg_own_state_at(own, res_p, 0, inner_header) == CG_OWN_LIFECYCLE_POSSIBLY_FREED);
+    CG_TEST_ASSERT(runner,
+                   cg_own_state_at(own, res_p, 0, cfg->exit) == CG_OWN_LIFECYCLE_POSSIBLY_FREED);
+    const cg_own_facts_t *exit_facts = cg_own_facts_at(own, res_p, 0, cfg->exit);
+    CG_TEST_ASSERT(runner, exit_facts != NULL && exit_facts->allocated && exit_facts->released &&
+                               !exit_facts->released_all);
+
+    /* The inner allocation propagates outward through the nested back edges:
+     * may-allocated at the inner header, LIVE and never released at the
+     * outer exit. */
+    CG_TEST_ASSERT(runner, cg_own_state_at(own, res_q, 0, inner_header) == CG_OWN_LIFECYCLE_LIVE);
+    CG_TEST_ASSERT(runner, cg_own_state_at(own, res_q, 0, cfg->exit) == CG_OWN_LIFECYCLE_LIVE);
+    const cg_own_facts_t *q_facts = cg_own_facts_at(own, res_q, 0, cfg->exit);
+    CG_TEST_ASSERT(runner, q_facts != NULL && q_facts->allocated && !q_facts->released);
+
+    chain_free(&chain);
+    env_free(&env);
+    return 0;
+}
+
 static int test_determinism(cg_test_runner_t *runner) {
     cg_ir_module_t *module_one = NULL;
     cg_cfg_t *cfg_one = NULL;
@@ -1080,6 +1222,8 @@ int main(void) {
     CG_TEST_RUN(&runner, test_unallocated_branch);
     CG_TEST_RUN(&runner, test_explanation_scope);
     CG_TEST_RUN(&runner, test_holder_query);
+    CG_TEST_RUN(&runner, test_facts_join_lattice);
+    CG_TEST_RUN(&runner, test_nested_loop_states);
     CG_TEST_RUN(&runner, test_determinism);
 
     (void)fprintf(stdout, "unit_ownership: %d/%d passed\n", runner.passed, runner.total);

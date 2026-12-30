@@ -72,9 +72,12 @@ typedef struct cg_own_solver {
 
 /* --- Fact helpers --- */
 
-/* Merges `src` into `dst` at a branch join: the may-dimensions accumulate
- * with OR, the all-paths dimensions with AND. */
-static void cg_own_facts_merge(cg_own_facts_t *dst, const cg_own_facts_t *src) {
+/* The path-fact lattice join (see cguard/ownership.h): the may-dimensions
+ * accumulate with OR (least upper bound), the all-paths dimensions with AND
+ * — the meet in the Boolean order, so the merged point asserts a definite
+ * property only when every incoming path does. Commutative, associative,
+ * idempotent; all-false facts are the bottom. */
+void cg_own_facts_join(cg_own_facts_t *dst, const cg_own_facts_t *src) {
     dst->allocated = dst->allocated || src->allocated;
     dst->released = dst->released || src->released;
     dst->moved = dst->moved || src->moved;
@@ -462,11 +465,11 @@ static void cg_own_walk_stmt(cg_own_solver_t *solver, const cg_ir_stmt_t *stmt) 
 
 /* --- Block transfer --- */
 
-/* Merges the predecessors' facts into the entry scratch state. The first
- * predecessor seeds the merge (copy), later ones join with OR/AND; a block
- * without predecessors stays at the bottom. A skipped release survives the
- * merge because every predecessor chain reaches the CFG entry, whose facts
- * carry no release before it. */
+/* Merges the predecessors' facts into the entry scratch state with the
+ * path-fact lattice join. The first predecessor seeds the merge (copy),
+ * later ones join; a block without predecessors stays at the bottom. A
+ * skipped release survives the merge because every predecessor chain
+ * reaches the CFG entry, whose facts carry no release before it. */
 static void cg_own_merge_in(cg_own_solver_t *solver, size_t function_index, size_t block) {
     const size_t resources = solver->resource_count;
     memset(solver->in_facts, 0, resources * sizeof(*solver->in_facts));
@@ -478,7 +481,7 @@ static void cg_own_merge_in(cg_own_solver_t *solver, size_t function_index, size
             if (!seeded) {
                 solver->in_facts[res] = pred[res];
             } else {
-                cg_own_facts_merge(&solver->in_facts[res], &pred[res]);
+                cg_own_facts_join(&solver->in_facts[res], &pred[res]);
             }
         }
         seeded = true;

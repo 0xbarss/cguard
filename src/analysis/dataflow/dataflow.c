@@ -13,8 +13,16 @@
  * analyses share the same machinery. The solver keeps one opaque OUT state
  * per block, computes each block's IN state by merging its input-side
  * neighbors, applies the transfer function, and re-enqueues neighbors when
- * a state changes. Iteration stops at a fixed point or when the optional
- * step cap is exhausted (reported via `converged`).
+ * a state changes. A block's first processing always stores its candidate
+ * state and re-enqueues its neighbors, even when the transfer preserves the
+ * stored state: bottom-initialized (growth) frameworks need that to seed
+ * propagation, and top-initialized (meet) frameworks need it to refine
+ * successors at all (a transfer that preserves the initial state must still
+ * tell its neighbors so they can shrink). Blocks unreachable from the seed
+ * are never enqueued and keep their initial state — bottom for growth
+ * frameworks, the conservative no-information top for meet frameworks.
+ * Iteration stops at a fixed point or when the optional step cap is
+ * exhausted (reported via `converged`).
  */
 
 typedef struct cg_df_adjacency {
@@ -192,6 +200,9 @@ typedef struct cg_df_solver {
     /* Neighbors re-enqueued when a block's OUT state changes. */
     cg_df_adjacency_t output_adjacency;
     bool *in_queue;
+    /* Blocks whose first processing already stored a state and re-enqueued
+     * their neighbors. */
+    bool *seen;
     cg_df_worklist_t worklist;
     void *in_state;
     void *out_state;
@@ -236,8 +247,9 @@ static bool cg_df_compute_in(cg_df_solver_t *solver, size_t block_idx) {
 
 /*
  * Pops one block, applies the transfer function, stores the candidate when
- * it changes the OUT state, and re-enqueues the output-side neighbors.
- * Returns false on callback failure or worklist allocation failure.
+ * it is the block's first processing or when it changes the OUT state, and
+ * re-enqueues the output-side neighbors. Returns false on callback failure
+ * or worklist allocation failure.
  */
 static bool cg_df_process_block(cg_df_solver_t *solver) {
     const cg_df_analysis_t *analysis = solver->analysis;
@@ -250,16 +262,21 @@ static bool cg_df_process_block(cg_df_solver_t *solver) {
      * The candidate OUT state lands in `out_state`; the solver owns change
      * detection (byte comparison against the stored OUT state) so a
      * transfer function cannot corrupt the fixed point by misreporting
-     * changes.
+     * changes. The first processing of a block always counts as a change:
+     * growth frameworks need the initial propagation pass even when a
+     * transfer preserves the initial state, and meet frameworks need it to
+     * shrink successors (their initial state is the conservative top).
      */
     analysis->transfer(solver->in_state, solver->out_state, &solver->cfg->blocks[block_idx],
                        analysis->user);
     solver->solution->iterations++;
     void *stored_state = cg_df_state_at(solver->solution->states, analysis->state_size, block_idx);
-    if (memcmp(solver->out_state, stored_state, analysis->state_size) == 0) {
+    bool changed = memcmp(solver->out_state, stored_state, analysis->state_size) != 0;
+    if (!changed && solver->seen[block_idx]) {
         return true;
     }
     memcpy(stored_state, solver->out_state, analysis->state_size);
+    solver->seen[block_idx] = true;
     const cg_df_adjacency_t *adjacency = &solver->output_adjacency;
     for (size_t offset = adjacency->offsets[block_idx]; offset < adjacency->offsets[block_idx + 1];
          offset++) {
@@ -304,9 +321,10 @@ cg_df_solution_t *cg_df_solve(const cg_cfg_t *cfg, const cg_df_analysis_t *analy
                   cg_df_build_adjacency(cfg, !forward, &solver.input_adjacency) &&
                   cg_df_build_adjacency(cfg, forward, &solver.output_adjacency);
     solver.in_queue = (bool *)calloc(cfg->block_count, sizeof(*solver.in_queue));
+    solver.seen = (bool *)calloc(cfg->block_count, sizeof(*solver.seen));
     solver.in_state = calloc(1, analysis->state_size);
     solver.out_state = calloc(1, analysis->state_size);
-    run_ok = run_ok && solver.in_queue != NULL && solver.in_state != NULL &&
+    run_ok = run_ok && solver.in_queue != NULL && solver.seen != NULL && solver.in_state != NULL &&
              solver.out_state != NULL && cg_df_worklist_push(&solver.worklist, seed);
     if (run_ok) {
         solver.in_queue[seed] = true;
@@ -322,6 +340,7 @@ cg_df_solution_t *cg_df_solve(const cg_cfg_t *cfg, const cg_df_analysis_t *analy
 
     cg_df_worklist_free(&solver.worklist);
     free(solver.in_queue);
+    free(solver.seen);
     free(solver.in_state);
     free(solver.out_state);
     cg_df_free_adjacency(&solver.input_adjacency);

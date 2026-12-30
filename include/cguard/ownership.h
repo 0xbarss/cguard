@@ -247,6 +247,20 @@ typedef struct cg_own_facts {
 } cg_own_facts_t;
 
 /*
+ * Joins `src` into `dst`, making `dst` the least upper bound of the two
+ * fact sets in the path-fact lattice. The may-dimensions join with OR (a
+ * dimension holds when any incoming path establishes it); the all-paths
+ * dimensions join with AND — the meet in the Boolean order, and the
+ * conservative join for definite properties: the merged point asserts a
+ * property on all paths only when every incoming path does. The join is
+ * commutative, associative, and idempotent; all-false facts are the
+ * lattice bottom. The inference applies it at every block-entry merge,
+ * branch joins and loop back edges included; diagnostics may use it to
+ * combine facts over analyzed paths.
+ */
+void cg_own_facts_join(cg_own_facts_t *dst, const cg_own_facts_t *src);
+
+/*
  * A recorded ownership transition: the provenance of a resource's release
  * or replacement — which modeled operation acted on it and where. Recorded
  * once per (operation, resource) from the points-to solution's resolved

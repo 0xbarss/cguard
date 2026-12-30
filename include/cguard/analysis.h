@@ -135,9 +135,19 @@ size_t cg_cfg_walk(const cg_cfg_t *cfg, cg_df_direction_t direction, size_t star
  *   1. compute a block's IN state as the merge of its predecessors' OUT
  *      states (INIT state when it has no predecessor yet),
  *   2. apply `transfer` to produce a candidate OUT state,
- *   3. if the candidate differs from the stored OUT state, store it and
- *      re-enqueue the block's neighbors (successors forward, predecessors
- *      backward).
+ *   3. if this is the block's first processing or the candidate differs
+ *      from the stored OUT state, store it and re-enqueue the block's
+ *      neighbors (successors forward, predecessors backward).
+ *
+ * Both framework shapes are supported: bottom-initialized growth analyses
+ * (states grow from `init` toward the top, `merge` is the join) and
+ * top-initialized meet analyses (states shrink from `init` toward the
+ * bottom, `merge` is the meet). The first-processing propagation pass is
+ * what lets a top-initialized analysis refine its successors at all: a
+ * transfer that preserves the initial state must still notify its
+ * neighbors. Blocks unreachable from the seed are never enqueued and keep
+ * their initial state — bottom for growth analyses, the conservative
+ * no-information top for meet analyses.
  *
  * Callback contracts:
  *  - `init` writes the bottom/initial state into `state` (must succeed for
