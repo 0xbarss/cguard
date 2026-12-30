@@ -5,6 +5,7 @@
 #include "cguard/diagnostic.h"
 #include "cguard/ir.h"
 #include "cguard/ownership.h"
+#include "cguard/summaries.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -94,6 +95,9 @@ typedef struct ms_function_scan {
 /* The detector context. */
 typedef struct ms_detector {
     const cg_own_solution_t *own;
+    /* Borrowed function summaries for the interprocedural checks (NULL runs
+     * the intraprocedural scan). */
+    const cg_sum_solution_t *summaries;
     size_t resource_count;
     /* Object node -> resource index (CG_PT_NO_INDEX otherwise). */
     size_t *object_resource;
@@ -863,6 +867,42 @@ static bool ms_check_cross_block(ms_detector_t *det, size_t function,
 
 /* --- Leak detection --- */
 
+/*
+ * True when the function summaries record that `resource` leaves the function
+ * without an intraprocedural release: it escapes via the return (the caller
+ * receives ownership), or a call site consumes it (the call's block reaches
+ * the unified exit, so every path leaving the function passed the call).
+ * May-facts suppress may-findings: the suppression direction is the
+ * conservative one for leak reporting.
+ */
+static bool ms_interproc_release(ms_detector_t *det, size_t function,
+                                 const ms_function_scan_t *scan, size_t resource) {
+    if (cg_sum_escapes(det->summaries, function, resource)) {
+        return true;
+    }
+    size_t releases = cg_sum_release_count(det->summaries, function);
+    for (size_t pos = 0; pos < releases; pos++) {
+        const cg_sum_release_t *entry = cg_sum_release_at(det->summaries, function, pos);
+        if (entry == NULL || entry->resource != resource) {
+            continue;
+        }
+        if (entry->block >= scan->cfg->block_count || !scan->reachable[entry->block]) {
+            continue;
+        }
+        bool *reach = ms_reachable_from(scan->cfg, entry->block);
+        if (reach == NULL) {
+            det->oom = true;
+            return false;
+        }
+        bool reaches_exit = reach[scan->cfg->exit];
+        free(reach);
+        if (reaches_exit) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ms_check_leaks(ms_detector_t *det, size_t function, const ms_function_scan_t *scan) {
     const cg_cfg_t *cfg = scan->cfg;
     if (cfg->exit >= cfg->block_count || !scan->reachable[cfg->exit]) {
@@ -874,8 +914,85 @@ static bool ms_check_leaks(ms_detector_t *det, size_t function, const ms_functio
         if (res == NULL || facts == NULL || !facts->allocated || facts->released || facts->moved) {
             continue;
         }
+        if (det->summaries != NULL && ms_interproc_release(det, function, scan, resource)) {
+            continue;
+        }
         if (!ms_emit(det, CG_DIAG_MEMORY_LEAK, CG_DIAG_POTENTIAL, CG_DIAG_CATEGORY_POTENTIAL_DEFECT,
                      resource, function, cfg->exit, res->site, false, (cg_ir_span_t){0}, NULL)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* --- Cross-function use-after-free (function summaries) --- */
+
+/*
+ * A call site that consumes a resource (the summaries record the release)
+ * followed by a use of a pointer that may reference the released resource.
+ * Within one block the statement order decides (a use strictly after the
+ * call proves the finding — Proven under model, like the intraprocedural
+ * same-block tier); across blocks reachability of the use from the call's
+ * block makes the finding Potential.
+ */
+static bool ms_interproc_use(ms_detector_t *det, size_t function, const ms_function_scan_t *scan,
+                             const cg_sum_release_t *entry, const cg_resource_t *res,
+                             const bool *reach) {
+    bool solved = true;
+    for (size_t block = 0; block < scan->cfg->block_count && solved; block++) {
+        if (!reach[block] || !scan->reachable[block]) {
+            continue;
+        }
+        bool same_block = block == entry->block;
+        for (size_t use = scan->use_offsets[block]; use < scan->use_offsets[block + 1] && solved;
+             use++) {
+            const ms_use_t *entry_use = &scan->uses[use];
+            if (entry_use->var == NULL) {
+                continue;
+            }
+            if (same_block && entry_use->stmt_index <= entry->stmt) {
+                continue;
+            }
+            if (!ms_set_contains(ms_points_to_at(det, entry_use->var, block), res->object_node)) {
+                continue;
+            }
+            solved = ms_emit(
+                det, CG_DIAG_USE_AFTER_FREE, same_block ? CG_DIAG_PROVEN : CG_DIAG_POTENTIAL,
+                same_block ? CG_DIAG_CATEGORY_NATIVE : CG_DIAG_CATEGORY_POTENTIAL_DEFECT,
+                entry->resource, function, block, entry_use->span, true, entry->site,
+                entry_use->var->name);
+        }
+    }
+    return solved;
+}
+
+static bool ms_check_interproc_uaf(ms_detector_t *det, size_t function,
+                                   const ms_function_scan_t *scan) {
+    if (det->summaries == NULL) {
+        return true;
+    }
+    size_t releases = cg_sum_release_count(det->summaries, function);
+    for (size_t pos = 0; pos < releases; pos++) {
+        const cg_sum_release_t *entry = cg_sum_release_at(det->summaries, function, pos);
+        if (entry == NULL) {
+            continue;
+        }
+        if (entry->resource >= det->resource_count || entry->block >= scan->cfg->block_count ||
+            !scan->reachable[entry->block]) {
+            continue;
+        }
+        const cg_resource_t *res = cg_resource_at(det->own->resources, entry->resource);
+        if (res == NULL) {
+            continue;
+        }
+        bool *reach = ms_reachable_from(scan->cfg, entry->block);
+        if (reach == NULL) {
+            det->oom = true;
+            return false;
+        }
+        bool solved = ms_interproc_use(det, function, scan, entry, res, reach);
+        free(reach);
+        if (!solved) {
             return false;
         }
     }
@@ -965,6 +1082,7 @@ static bool ms_scan_function(ms_detector_t *det, size_t function) {
         }
     }
     solved = solved && ms_check_cross_block(det, function, &scan);
+    solved = solved && ms_check_interproc_uaf(det, function, &scan);
     solved = solved && ms_check_leaks(det, function, &scan);
     ms_scan_free(&scan);
     return solved;
@@ -973,12 +1091,18 @@ static bool ms_scan_function(ms_detector_t *det, size_t function) {
 /* --- Public API --- */
 
 cg_diag_report_t *cg_memory_safety_scan(const cg_own_solution_t *ownership) {
+    return cg_memory_safety_scan_with_summaries(ownership, NULL);
+}
+
+cg_diag_report_t *cg_memory_safety_scan_with_summaries(const cg_own_solution_t *ownership,
+                                                       const cg_sum_solution_t *summaries) {
     if (ownership == NULL || ownership->points_to == NULL) {
         return NULL;
     }
     ms_detector_t det;
     memset(&det, 0, sizeof(det));
     det.own = ownership;
+    det.summaries = summaries;
     det.resource_count = ownership->resources != NULL ? ownership->resources->resource_count : 0;
 
     cg_diag_report_t *report = (cg_diag_report_t *)calloc(1, sizeof(*report));

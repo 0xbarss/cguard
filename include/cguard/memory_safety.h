@@ -3,6 +3,7 @@
 
 #include "cguard/diagnostic.h"
 #include "cguard/ownership.h"
+#include "cguard/summaries.h"
 
 /*
  * Memory-safety detection over the ownership inference: the first consumer
@@ -37,12 +38,23 @@
  *    at Potential; a path that skips the allocation masks nothing (the
  *    finding is a may-claim), while a release on some path masks the leak
  *    (may-release merges at the unified exit).
+ *  - Cross-function ownership (with function summaries): a resource escaping
+ *    via its function's return is not leaked there (it left with the
+ *    caller), and a resource passed to a consuming callee is released by the
+ *    call even though the function itself contains no release of it — both
+ *    suppress the caller-side leak finding. A use of a pointer that may
+ *    reference such a released resource after the call is a cross-function
+ *    use-after-free: statement order within one block proves it (Proven
+ *    under model), reachability across blocks makes it Potential.
  *
  * Known limitations (documented boundaries of this layer):
  *
- *  - Per-function isolation (the points-to flow contract): a resource
- *    allocated in one function and released in another reads as leaked at
- *    the caller's exit until interprocedural flow arrives.
+ *  - Per-function isolation (the points-to flow contract) applies unless
+ *    function summaries are supplied: without them, a resource allocated in
+ *    one function and released in another reads as leaked at the caller's
+ *    exit. With summaries the release is linked through the summary's
+ *    call-site consumption facts (may-facts: the call may release the
+ *    resource, not that every path does).
  *  - Block-granularity points-to: the sets a use is checked against are
  *    the block's exit states. A pointer reassigned later in the block
  *    reads at its exit value, which can miss a use (false negatives, e.g.,
@@ -71,5 +83,17 @@
  * a valid report with zero findings.
  */
 cg_diag_report_t *cg_memory_safety_scan(const cg_own_solution_t *ownership);
+
+/*
+ * Scans `ownership` with the interprocedural function summaries of `summaries`
+ * (borrowed; NULL runs the intraprocedural scan): the summaries unlink the
+ * cross-function leak findings (resources escaping via returns and resources
+ * released at consuming call sites) and add the cross-function
+ * use-after-free check over the call-site consumption linkages. The summaries
+ * must have been built from the same module, CFGs, and resource solution
+ * behind `ownership`. Returns NULL for invalid input or allocation failure.
+ */
+cg_diag_report_t *cg_memory_safety_scan_with_summaries(const cg_own_solution_t *ownership,
+                                                       const cg_sum_solution_t *summaries);
 
 #endif /* CGUARD_MEMORY_SAFETY_H */

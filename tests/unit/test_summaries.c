@@ -1,0 +1,1095 @@
+#include "cguard/analysis.h"
+#include "cguard/cfg.h"
+#include "cguard/diagnostic.h"
+#include "cguard/ir.h"
+#include "cguard/memory_safety.h"
+#include "cguard/ownership.h"
+#include "cguard/summaries.h"
+#include "test_harness.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * Function-summary tests over hand-built IR modules with per-function CFGs.
+ * The contract under test is documented in cguard/summaries.h: parameter
+ * release/read behavior and return ownership are inferred from the body (a
+ * release on a may-hold-incoming variable, an alias copy, an allocation
+ * flowing to a return), consumption forwards through call chains in
+ * callee-first order, and the memory-safety scan consumes the summaries to
+ * unlink cross-function leaks and to report cross-function use-after-free.
+ *
+ * Test bodies are flat, assert-dense sequences by design; the cognitive
+ * complexity they carry comes from CG_TEST_ASSERT/CG_TEST_RUN expansions,
+ * so the check is scoped out for this file only.
+ */
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
+/* Tests build at most a handful of functions; a fixed CFG array keeps the
+ * environment stack-owned. */
+#define SUM_ENV_CFG_CAPACITY 8
+
+typedef struct sum_env {
+    cg_ir_module_t *module;
+    const cg_ir_type_t *int_type;
+    const cg_ir_type_t *ptr_type;
+    const cg_ir_type_t *fn_type;
+    /* One CFG per module function, indexed like the functions. */
+    cg_cfg_t *cfgs[SUM_ENV_CFG_CAPACITY];
+    size_t cfg_count;
+    /* The solved chain (built by env_solve). */
+    cg_pt_flow_solution_t *points_to;
+    cg_resource_solution_t *resources;
+    cg_own_solution_t *ownership;
+    cg_sum_solution_t *summaries;
+} sum_env_t;
+
+static cg_ir_span_t span_on_line(unsigned int line) {
+    cg_ir_span_t span;
+    memset(&span, 0, sizeof(span));
+    span.begin.line = line;
+    span.end.line = line;
+    span.end.column = 1;
+    return span;
+}
+
+static bool env_init(sum_env_t *env) {
+    memset(env, 0, sizeof(*env));
+    env->module = cg_ir_module_new();
+    if (env->module == NULL) {
+        return false;
+    }
+    env->int_type = cg_ir_type_integer(env->module, 32, true);
+    env->ptr_type = env->int_type != NULL ? cg_ir_type_pointer(env->module, env->int_type) : NULL;
+    env->fn_type =
+        env->int_type != NULL ? cg_ir_type_function(env->module, env->int_type, NULL, 0) : NULL;
+    return env->ptr_type != NULL && env->fn_type != NULL;
+}
+
+/* Builds and stores the CFG for `func` (call after the body is set). */
+static bool env_add_cfg(sum_env_t *env, cg_ir_function_t *func) {
+    if (env->cfg_count >= SUM_ENV_CFG_CAPACITY) {
+        return false;
+    }
+    cg_cfg_t *cfg = cg_cfg_build(func);
+    if (cfg == NULL) {
+        return false;
+    }
+    env->cfgs[env->cfg_count++] = cfg;
+    return true;
+}
+
+/* The solve API takes a const view of the CFG array. */
+static const cg_cfg_t *const *env_cfg_view(const sum_env_t *env) {
+    return (const cg_cfg_t *const *)env->cfgs;
+}
+
+static void env_free(sum_env_t *env) {
+    cg_sum_solution_free(env->summaries);
+    env->summaries = NULL;
+    cg_own_solution_free(env->ownership);
+    env->ownership = NULL;
+    cg_resource_solution_free(env->resources);
+    env->resources = NULL;
+    cg_pt_flow_solution_free(env->points_to);
+    env->points_to = NULL;
+    for (size_t idx = 0; idx < env->cfg_count; idx++) {
+        cg_cfg_free(env->cfgs[idx]);
+        env->cfgs[idx] = NULL;
+    }
+    env->cfg_count = 0;
+    cg_ir_module_free(env->module);
+    env->module = NULL;
+}
+
+/* Builds the analysis chain over the current functions: flow points-to,
+ * resources, ownership, summaries. */
+static bool env_solve(sum_env_t *env) {
+    env->points_to = cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count);
+    if (env->points_to == NULL) {
+        return false;
+    }
+    env->resources = cg_resource_solve(env->points_to);
+    if (env->resources == NULL) {
+        return false;
+    }
+    env->ownership = cg_own_solve(env->resources);
+    if (env->ownership == NULL) {
+        return false;
+    }
+    env->summaries = cg_sum_solve(env->module, env_cfg_view(env), env->cfg_count, env->resources);
+    return env->summaries != NULL;
+}
+
+static cg_ir_function_t *add_function(sum_env_t *env, const char *name, bool has_body) {
+    cg_ir_function_t *func = cg_ir_function_new(env->module, name, env->fn_type, span_on_line(1));
+    if (func == NULL) {
+        return NULL;
+    }
+    if (has_body) {
+        cg_ir_stmt_t *body = cg_ir_stmt_block(env->module, NULL, 0, span_on_line(2));
+        if (body == NULL || !cg_ir_function_set_body(func, body)) {
+            return NULL;
+        }
+    }
+    return func;
+}
+
+static cg_ir_variable_t *add_local(sum_env_t *env, cg_ir_function_t *func, const char *name,
+                                   const cg_ir_type_t *type, unsigned int line) {
+    cg_ir_variable_t *var = cg_ir_variable_new(env->module, name, type, span_on_line(line));
+    if (var == NULL || !cg_ir_function_add_local(func, var)) {
+        return NULL;
+    }
+    return var;
+}
+
+static cg_ir_variable_t *add_param(sum_env_t *env, cg_ir_function_t *func, const char *name,
+                                   const cg_ir_type_t *type, unsigned int line) {
+    cg_ir_variable_t *var = cg_ir_variable_new(env->module, name, type, span_on_line(line));
+    if (var == NULL || !cg_ir_function_add_param(func, var)) {
+        return NULL;
+    }
+    return var;
+}
+
+static cg_ir_expr_t *var_ref(sum_env_t *env, const cg_ir_variable_t *var, unsigned int line) {
+    return cg_ir_expr_var_ref(env->module, var, span_on_line(line));
+}
+
+static cg_ir_expr_t *int_const(sum_env_t *env, int64_t value, unsigned int line) {
+    return cg_ir_expr_const_int(env->module, value, env->int_type, span_on_line(line));
+}
+
+static cg_ir_expr_t *call_fn(sum_env_t *env, const char *name, cg_ir_expr_t *const *args,
+                             size_t arg_count, unsigned int line) {
+    cg_ir_expr_t *callee = cg_ir_expr_func_ref(env->module, name, NULL, span_on_line(line));
+    if (callee == NULL) {
+        return NULL;
+    }
+    return cg_ir_expr_call(env->module, callee, args, arg_count, span_on_line(line));
+}
+
+/* A one-argument allocation call (the size argument is a placeholder);
+ * NULL when the IR builders fail. */
+static cg_ir_expr_t *alloc_call(sum_env_t *env, unsigned int line) {
+    cg_ir_expr_t *size = int_const(env, 10, line);
+    if (size == NULL) {
+        return NULL;
+    }
+    cg_ir_expr_t *args[1] = {size};
+    return call_fn(env, "malloc", args, 1, line);
+}
+
+/* `free(arg)` as an expression statement. */
+static cg_ir_stmt_t *free_stmt(sum_env_t *env, cg_ir_expr_t *arg, unsigned int line) {
+    if (arg == NULL) {
+        return NULL;
+    }
+    cg_ir_expr_t *args[1] = {arg};
+    cg_ir_expr_t *call = call_fn(env, "free", args, 1, line);
+    if (call == NULL) {
+        return NULL;
+    }
+    return cg_ir_stmt_expr(env->module, call, span_on_line(line));
+}
+
+/* `name(arg)` as an expression statement. */
+static cg_ir_stmt_t *call_stmt(sum_env_t *env, const char *name, cg_ir_expr_t *arg,
+                               unsigned int line) {
+    if (arg == NULL) {
+        return NULL;
+    }
+    cg_ir_expr_t *args[1] = {arg};
+    cg_ir_expr_t *call = call_fn(env, name, args, 1, line);
+    if (call == NULL) {
+        return NULL;
+    }
+    return cg_ir_stmt_expr(env->module, call, span_on_line(line));
+}
+
+/* `p = malloc(10);` as a statement. */
+static cg_ir_stmt_t *alloc_assign(sum_env_t *env, cg_ir_variable_t *var_p, unsigned int line) {
+    cg_ir_expr_t *alloc = alloc_call(env, line);
+    if (alloc == NULL) {
+        return NULL;
+    }
+    return cg_ir_stmt_assign(env->module, var_ref(env, var_p, line), alloc, span_on_line(line));
+}
+
+/* `*p = 1;` as a statement (a dereference use of `p`). */
+static cg_ir_stmt_t *deref_assign(sum_env_t *env, cg_ir_variable_t *var_p, unsigned int line) {
+    cg_ir_expr_t *deref =
+        cg_ir_expr_deref(env->module, var_ref(env, var_p, line), span_on_line(line));
+    if (deref == NULL) {
+        return NULL;
+    }
+    return cg_ir_stmt_assign(env->module, deref, int_const(env, 1, line), span_on_line(line));
+}
+
+/* `return value;` as a statement. */
+static cg_ir_stmt_t *return_stmt(sum_env_t *env, cg_ir_expr_t *value, unsigned int line) {
+    return cg_ir_stmt_return(env->module, value, span_on_line(line));
+}
+
+static cg_ir_stmt_t *block_of(sum_env_t *env, cg_ir_stmt_t *const *stmts, size_t count,
+                              unsigned int line) {
+    return cg_ir_stmt_block(env->module, stmts, count, span_on_line(line));
+}
+
+/* `if (cond) then_branch;` (no else). */
+static cg_ir_stmt_t *if_stmt(sum_env_t *env, cg_ir_expr_t *cond, cg_ir_stmt_t *then_branch,
+                             unsigned int line) {
+    return cg_ir_stmt_if(env->module, cond, then_branch, NULL, span_on_line(line));
+}
+
+/* `while (cond) body;` */
+static cg_ir_stmt_t *while_stmt(sum_env_t *env, cg_ir_expr_t *cond, cg_ir_stmt_t *body,
+                                unsigned int line) {
+    return cg_ir_stmt_while(env->module, cond, body, span_on_line(line));
+}
+
+/* Sets the function body from a statement list and stores its CFG. */
+static bool finish_function(sum_env_t *env, cg_ir_function_t *func, cg_ir_stmt_t *const *stmts,
+                            size_t count, unsigned int line) {
+    cg_ir_stmt_t *body = block_of(env, stmts, count, line);
+    if (body == NULL || !cg_ir_function_set_body(func, body) || !env_add_cfg(env, func)) {
+        return false;
+    }
+    return true;
+}
+
+/* --- Invalid input --- */
+
+static int test_invalid_input(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* A minimal solved chain to test the structural rejections against. */
+    cg_ir_function_t *first = add_function(&env, "first", true);
+    cg_ir_function_t *second = add_function(&env, "second", true);
+    CG_TEST_ASSERT(runner, first != NULL && second != NULL && env_add_cfg(&env, first) &&
+                               env_add_cfg(&env, second));
+    if (!env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner,
+                   cg_sum_solve(NULL, env_cfg_view(&env), env.cfg_count, env.resources) == NULL);
+    CG_TEST_ASSERT(runner, cg_sum_solve(env.module, NULL, env.cfg_count, env.resources) == NULL);
+    CG_TEST_ASSERT(runner,
+                   cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, NULL) == NULL);
+    /* A cfg_count mismatching the module function count is rejected. */
+    CG_TEST_ASSERT(runner, cg_sum_solve(env.module, env_cfg_view(&env), 1, env.resources) == NULL);
+    /* Swapped CFG order: each CFG belongs to the other index's function. */
+    const cg_cfg_t *const swapped[2] = {env.cfgs[1], env.cfgs[0]};
+    CG_TEST_ASSERT(runner, cg_sum_solve(env.module, swapped, 2, env.resources) == NULL);
+    env_free(&env);
+    /* An empty module with a valid resource solution yields an empty
+     * solution. */
+    sum_env_t empty;
+    if (!env_init(&empty)) {
+        return 1;
+    }
+    empty.points_to = cg_pt_solve_flow(empty.module, NULL, 0);
+    CG_TEST_ASSERT(runner, empty.points_to != NULL);
+    if (empty.points_to == NULL) {
+        env_free(&empty);
+        return 1;
+    }
+    empty.resources = cg_resource_solve(empty.points_to);
+    CG_TEST_ASSERT(runner, empty.resources != NULL);
+    if (empty.resources == NULL) {
+        env_free(&empty);
+        return 1;
+    }
+    cg_sum_solution_t *none = cg_sum_solve(empty.module, NULL, 0, empty.resources);
+    CG_TEST_ASSERT(runner, none != NULL && none->converged && none->summary_count == 0);
+    cg_sum_solution_free(none);
+    env_free(&empty);
+    return 0;
+}
+
+/* --- Parameter release (direct) --- */
+
+static int test_direct_release(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void destroy(void *p) { free(p); } */
+    cg_ir_function_t *destroy = add_function(&env, "destroy", true);
+    cg_ir_variable_t *param_p = add_param(&env, destroy, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, param_p, 4), 4);
+    CG_TEST_ASSERT(runner, destroy != NULL && param_p != NULL && free_p != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {free_p};
+    if (!finish_function(&env, destroy, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, !cg_sum_param_reads(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, cg_sum_param_evidence_count(env.summaries, 0, 0) == 1);
+    const cg_sum_evidence_t *evidence = cg_sum_param_evidence_at(env.summaries, 0, 0, 0);
+    CG_TEST_ASSERT(runner, evidence != NULL && evidence->kind == CG_SUM_EVIDENCE_RELEASED &&
+                               evidence->site.begin.line == 4);
+    /* Out-of-range positions and parameters answer NULL/false. */
+    CG_TEST_ASSERT(runner, cg_sum_param_evidence_at(env.summaries, 0, 0, 1) == NULL);
+    CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 1));
+    CG_TEST_ASSERT(runner, cg_sum_at(env.summaries, 7) == NULL);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Parameter release through an alias copy --- */
+
+static int test_alias_release(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void d2(void *p) { void *q = p; free(q); } */
+    cg_ir_function_t *func = add_function(&env, "d2", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    cg_ir_variable_t *local_q = add_local(&env, func, "q", env.ptr_type, 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL && local_q != NULL);
+    cg_ir_expr_t *copy = var_ref(&env, param_p, 4);
+    cg_ir_stmt_t *copy_stmt =
+        cg_ir_stmt_assign(env.module, var_ref(&env, local_q, 4), copy, span_on_line(4));
+    cg_ir_stmt_t *free_q = free_stmt(&env, var_ref(&env, local_q, 5), 5);
+    CG_TEST_ASSERT(runner, copy_stmt != NULL && free_q != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {copy_stmt, free_q};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    env_free(&env);
+    return 0;
+}
+
+/* --- A reassignment kills the incoming value --- */
+
+static int test_reassign_kills_incoming(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void k(void *p) { p = malloc(10); free(p); } */
+    cg_ir_function_t *func = add_function(&env, "k", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, param_p, 4);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, param_p, 5), 5);
+    CG_TEST_ASSERT(runner, alloc != NULL && free_p != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc, free_p};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The free acts on the function's own allocation, not the incoming one. */
+    CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 0));
+    env_free(&env);
+    return 0;
+}
+
+/* --- Conditional and loop releases (may semantics) --- */
+
+static int test_conditional_release(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void c(void *p, int flag) { if (flag) free(p); } */
+    cg_ir_function_t *func = add_function(&env, "c", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    cg_ir_variable_t *param_flag = add_param(&env, func, "flag", env.int_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, param_p, 4), 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL && param_flag != NULL && free_p != NULL);
+    cg_ir_expr_t *cond = var_ref(&env, param_flag, 4);
+    cg_ir_stmt_t *branch = if_stmt(&env, cond, free_p, 4);
+    CG_TEST_ASSERT(runner, branch != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {branch};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    env_free(&env);
+    return 0;
+}
+
+static int test_loop_release(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void l(void *p, int n) { while (n) free(p); } */
+    cg_ir_function_t *func = add_function(&env, "l", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    cg_ir_variable_t *param_n = add_param(&env, func, "n", env.int_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, param_p, 4), 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL && param_n != NULL && free_p != NULL);
+    cg_ir_expr_t *cond = var_ref(&env, param_n, 4);
+    cg_ir_stmt_t *loop_body[1] = {free_p};
+    cg_ir_stmt_t *body = block_of(&env, loop_body, 1, 4);
+    cg_ir_stmt_t *loop = while_stmt(&env, cond, body, 4);
+    CG_TEST_ASSERT(runner, body != NULL && loop != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {loop};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    env_free(&env);
+    return 0;
+}
+
+/* --- Read behavior (a borrowed parameter) --- */
+
+static int test_read_borrow(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void r(void *p) { *p = 1; } */
+    cg_ir_function_t *func = add_function(&env, "r", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *use = deref_assign(&env, param_p, 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL && use != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {use};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_reads(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 0));
+    const cg_sum_evidence_t *evidence = cg_sum_param_evidence_at(env.summaries, 0, 0, 0);
+    CG_TEST_ASSERT(runner, evidence != NULL && evidence->kind == CG_SUM_EVIDENCE_READ &&
+                               evidence->site.begin.line == 4);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Multiple parameters keep their identities --- */
+
+static int test_multi_param(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void d(void *a, void *b) { free(a); } */
+    cg_ir_function_t *func = add_function(&env, "d", true);
+    cg_ir_variable_t *param_a = add_param(&env, func, "a", env.ptr_type, 3);
+    cg_ir_variable_t *param_b = add_param(&env, func, "b", env.ptr_type, 3);
+    cg_ir_stmt_t *free_a = free_stmt(&env, var_ref(&env, param_a, 4), 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_a != NULL && param_b != NULL && free_a != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {free_a};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 1));
+    env_free(&env);
+    return 0;
+}
+
+/* --- Owned returns --- */
+
+static int test_owned_return(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void *create(void) { return malloc(10); } */
+    cg_ir_function_t *func = add_function(&env, "create", true);
+    cg_ir_expr_t *alloc = alloc_call(&env, 4);
+    cg_ir_stmt_t *ret = return_stmt(&env, alloc, 4);
+    CG_TEST_ASSERT(runner, func != NULL && alloc != NULL && ret != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {ret};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_returns_owned(env.summaries, 0));
+    CG_TEST_ASSERT(runner, cg_sum_return_count(env.summaries, 0) == 1);
+    const cg_sum_return_t *entry = cg_sum_return_at(env.summaries, 0, 0);
+    /* A direct `return malloc(...)` carries no resource identity (the
+     * points-to engine models value-position allocations only): the return
+     * is owned, and no named resource escapes. */
+    CG_TEST_ASSERT(runner, entry != NULL && !entry->via_callee &&
+                               entry->resource == CG_SUM_NO_RESOURCE &&
+                               entry->callee == CG_SUM_NO_FUNCTION && entry->site.begin.line == 4);
+    CG_TEST_ASSERT(runner, !cg_sum_escapes(env.summaries, 0, 0));
+    env_free(&env);
+    return 0;
+}
+
+/* --- Owned return through a local copy (declaration form) --- */
+
+static int test_owned_return_copy(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void *c2(void) { void *p = malloc(10); return p; } */
+    cg_ir_function_t *func = add_function(&env, "c2", true);
+    cg_ir_variable_t *local_p = add_local(&env, func, "p", env.ptr_type, 4);
+    CG_TEST_ASSERT(runner, func != NULL && local_p != NULL);
+    cg_ir_expr_t *alloc = alloc_call(&env, 4);
+    CG_TEST_ASSERT(runner, alloc != NULL);
+    cg_ir_expr_t *init = alloc;
+    CG_TEST_ASSERT(runner, cg_ir_variable_set_initializer(local_p, init));
+    cg_ir_stmt_t *decl = cg_ir_stmt_decl(env.module, local_p, span_on_line(4));
+    cg_ir_stmt_t *ret = return_stmt(&env, var_ref(&env, local_p, 5), 5);
+    CG_TEST_ASSERT(runner, decl != NULL && ret != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {decl, ret};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_returns_owned(env.summaries, 0));
+    CG_TEST_ASSERT(runner, cg_sum_escapes(env.summaries, 0, 0));
+    env_free(&env);
+    return 0;
+}
+
+/* --- A borrowed return is not owned --- */
+
+static int test_borrowed_return_not_owned(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void *id(void *p) { return p; } */
+    cg_ir_function_t *func = add_function(&env, "id", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *ret = return_stmt(&env, var_ref(&env, param_p, 4), 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL && ret != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {ret};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, !cg_sum_returns_owned(env.summaries, 0));
+    CG_TEST_ASSERT(runner, cg_sum_return_count(env.summaries, 0) == 0);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Consumption forwarding through a call ---
+ *
+ * The forwarder is declared before the consumer, so module order is
+ * caller-first: only the callee-first processing order makes the forwarding
+ * fact visible. */
+
+static int test_forwarded_consumption(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void f(void *p) { destroy(p); } */
+    cg_ir_function_t *forwarder = add_function(&env, "f", true);
+    cg_ir_variable_t *forwarder_p = add_param(&env, forwarder, "p", env.ptr_type, 6);
+    cg_ir_stmt_t *forward_call = call_stmt(&env, "destroy", var_ref(&env, forwarder_p, 7), 7);
+    cg_ir_stmt_t *forwarder_body[1] = {forward_call};
+    CG_TEST_ASSERT(runner, forwarder != NULL && forwarder_p != NULL && forward_call != NULL);
+    if (!finish_function(&env, forwarder, forwarder_body, 1, 6)) {
+        env_free(&env);
+        return 1;
+    }
+    /* void destroy(void *p) { free(p); } */
+    cg_ir_function_t *destroy = add_function(&env, "destroy", true);
+    cg_ir_variable_t *destroy_p = add_param(&env, destroy, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, destroy_p, 4), 4);
+    cg_ir_stmt_t *destroy_body[1] = {free_p};
+    CG_TEST_ASSERT(runner, destroy != NULL && destroy_p != NULL && free_p != NULL);
+    if (!finish_function(&env, destroy, destroy_body, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The forwarder's parameter is released through the call (the consumer
+     * is processed first despite the declaration order). */
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    const cg_sum_evidence_t *evidence = cg_sum_param_evidence_at(env.summaries, 0, 0, 0);
+    CG_TEST_ASSERT(runner, evidence != NULL && evidence->kind == CG_SUM_EVIDENCE_FORWARDED &&
+                               evidence->callee == 1 && evidence->site.begin.line == 7);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Transitive owned return through a call --- */
+
+static int test_chain_return(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* The caller is declared before the factory, so module order is
+     * caller-first: only the callee-first processing order makes the
+     * propagated return visible. */
+    /* void *dup(void) { return create(); } */
+    cg_ir_function_t *dup = add_function(&env, "dup", true);
+    cg_ir_expr_t *create_call = call_fn(&env, "create", NULL, 0, 7);
+    cg_ir_stmt_t *dup_ret = return_stmt(&env, create_call, 7);
+    cg_ir_stmt_t *dup_body[1] = {dup_ret};
+    CG_TEST_ASSERT(runner, dup != NULL && create_call != NULL && dup_ret != NULL);
+    if (!finish_function(&env, dup, dup_body, 1, 6)) {
+        env_free(&env);
+        return 1;
+    }
+    /* void *create(void) { return malloc(10); } */
+    cg_ir_function_t *create = add_function(&env, "create", true);
+    cg_ir_expr_t *alloc = alloc_call(&env, 4);
+    cg_ir_stmt_t *create_ret = return_stmt(&env, alloc, 4);
+    cg_ir_stmt_t *create_body[1] = {create_ret};
+    CG_TEST_ASSERT(runner, create != NULL && alloc != NULL && create_ret != NULL);
+    if (!finish_function(&env, create, create_body, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_returns_owned(env.summaries, 0));
+    CG_TEST_ASSERT(runner, cg_sum_returns_owned(env.summaries, 1));
+    const cg_sum_return_t *entry = cg_sum_return_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, entry != NULL && entry->via_callee && entry->callee == 1 &&
+                               entry->resource == CG_SUM_NO_RESOURCE &&
+                               entry->site.begin.line == 7);
+    env_free(&env);
+    return 0;
+}
+
+/* --- A call to a name the module does not define consumes nothing --- */
+
+static int test_external_call_no_consume(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void e(void *p) { not_in_module(p); } */
+    cg_ir_function_t *func = add_function(&env, "e", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *external = call_stmt(&env, "not_in_module", var_ref(&env, param_p, 4), 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL && external != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {external};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 0));
+    env_free(&env);
+    return 0;
+}
+
+/* --- Call-site consumption linkage --- */
+
+static int test_call_release_linkage(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* The caller is declared before the consumer, so module order is
+     * caller-first: only the callee-first processing order makes the
+     * linkage visible. */
+    /* void owner(void) { void *p = malloc(10); destroy(p); } */
+    cg_ir_function_t *owner = add_function(&env, "owner", true);
+    cg_ir_variable_t *owner_p = add_local(&env, owner, "p", env.ptr_type, 7);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, owner_p, 7);
+    cg_ir_stmt_t *destroy_call = call_stmt(&env, "destroy", var_ref(&env, owner_p, 8), 8);
+    cg_ir_stmt_t *owner_body[2] = {alloc, destroy_call};
+    CG_TEST_ASSERT(runner,
+                   owner != NULL && owner_p != NULL && alloc != NULL && destroy_call != NULL);
+    if (!finish_function(&env, owner, owner_body, 2, 6)) {
+        env_free(&env);
+        return 1;
+    }
+    /* void destroy(void *p) { free(p); } */
+    cg_ir_function_t *destroy = add_function(&env, "destroy", true);
+    cg_ir_variable_t *destroy_p = add_param(&env, destroy, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, destroy_p, 4), 4);
+    cg_ir_stmt_t *destroy_body[1] = {free_p};
+    CG_TEST_ASSERT(runner, destroy != NULL && destroy_p != NULL && free_p != NULL);
+    if (!finish_function(&env, destroy, destroy_body, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_release_count(env.summaries, 0) == 1);
+    const cg_sum_release_t *release = cg_sum_release_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, release != NULL && release->callee == 1 && release->argument == 0 &&
+                               release->resource == 0 && release->site.begin.line == 8);
+    const cg_cfg_t *cfg = env.cfgs[0];
+    CG_TEST_ASSERT(runner, release->block < cfg->block_count &&
+                               release->stmt < cfg->blocks[release->block].stmt_count);
+    env_free(&env);
+    return 0;
+}
+
+/* --- A recursive function keeps its body-local facts --- */
+
+static int test_recursive_body_local(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void rec(void *p, int c) { if (c) free(p); rec(p, c); } */
+    cg_ir_function_t *func = add_function(&env, "rec", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    cg_ir_variable_t *param_c = add_param(&env, func, "c", env.int_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, param_p, 4), 4);
+    cg_ir_expr_t *cond = var_ref(&env, param_c, 4);
+    cg_ir_stmt_t *branch = if_stmt(&env, cond, free_p, 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL && param_c != NULL && free_p != NULL &&
+                               branch != NULL);
+    /* The recursive call passes two arguments; build it directly. */
+    cg_ir_expr_t *args[2] = {var_ref(&env, param_p, 5), var_ref(&env, param_c, 5)};
+    cg_ir_expr_t *rec_call = call_fn(&env, "rec", args, 2, 5);
+    cg_ir_stmt_t *rec_stmt =
+        rec_call != NULL ? cg_ir_stmt_expr(env.module, rec_call, span_on_line(5)) : NULL;
+    CG_TEST_ASSERT(runner, rec_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {branch, rec_stmt};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The body-local free releases the parameter even in a call cycle. */
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    env_free(&env);
+    return 0;
+}
+
+/* --- Determinism --- */
+
+/* True when two summaries agree on every fact. */
+static bool summaries_equal(const cg_sum_solution_t *left, const cg_sum_solution_t *right) {
+    if (left->summary_count != right->summary_count) {
+        return false;
+    }
+    for (size_t idx = 0; idx < left->summary_count; idx++) {
+        const cg_sum_function_summary_t *summary_left = &left->summaries[idx];
+        const cg_sum_function_summary_t *summary_right = &right->summaries[idx];
+        if (summary_left->function != summary_right->function ||
+            summary_left->param_count != summary_right->param_count ||
+            summary_left->returns_owned != summary_right->returns_owned ||
+            summary_left->return_count != summary_right->return_count ||
+            summary_left->release_count != summary_right->release_count ||
+            summary_left->escaped_count != summary_right->escaped_count) {
+            return false;
+        }
+        for (size_t param = 0; param < summary_left->param_count; param++) {
+            if (summary_left->param_reads[param] != summary_right->param_reads[param] ||
+                summary_left->param_releases[param] != summary_right->param_releases[param]) {
+                return false;
+            }
+            if (cg_sum_param_evidence_count(left, idx, param) !=
+                cg_sum_param_evidence_count(right, idx, param)) {
+                return false;
+            }
+            for (size_t pos = 0; pos < cg_sum_param_evidence_count(left, idx, param); pos++) {
+                const cg_sum_evidence_t *evidence_left =
+                    cg_sum_param_evidence_at(left, idx, param, pos);
+                const cg_sum_evidence_t *evidence_right =
+                    cg_sum_param_evidence_at(right, idx, param, pos);
+                if (evidence_left == NULL || evidence_right == NULL ||
+                    evidence_left->kind != evidence_right->kind ||
+                    evidence_left->callee != evidence_right->callee ||
+                    evidence_left->site.begin.line != evidence_right->site.begin.line) {
+                    return false;
+                }
+            }
+        }
+        for (size_t pos = 0; pos < summary_left->return_count; pos++) {
+            const cg_sum_return_t *return_left = cg_sum_return_at(left, idx, pos);
+            const cg_sum_return_t *return_right = cg_sum_return_at(right, idx, pos);
+            if (return_left == NULL || return_right == NULL ||
+                return_left->via_callee != return_right->via_callee ||
+                return_left->resource != return_right->resource ||
+                return_left->callee != return_right->callee ||
+                return_left->site.begin.line != return_right->site.begin.line) {
+                return false;
+            }
+        }
+        for (size_t pos = 0; pos < summary_left->release_count; pos++) {
+            const cg_sum_release_t *release_left = cg_sum_release_at(left, idx, pos);
+            const cg_sum_release_t *release_right = cg_sum_release_at(right, idx, pos);
+            if (release_left == NULL || release_right == NULL ||
+                release_left->callee != release_right->callee ||
+                release_left->argument != release_right->argument ||
+                release_left->resource != release_right->resource ||
+                release_left->block != release_right->block ||
+                release_left->stmt != release_right->stmt ||
+                release_left->site.begin.line != release_right->site.begin.line) {
+                return false;
+            }
+        }
+        for (size_t pos = 0; pos < summary_left->escaped_count; pos++) {
+            if (summary_left->escaped[pos] != summary_right->escaped[pos]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int test_determinism(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* destroy(void *p){free(p);} + owner(void){p=malloc(10); destroy(p);} */
+    cg_ir_function_t *destroy = add_function(&env, "destroy", true);
+    cg_ir_variable_t *destroy_p = add_param(&env, destroy, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, destroy_p, 4), 4);
+    cg_ir_stmt_t *destroy_body[1] = {free_p};
+    CG_TEST_ASSERT(runner, destroy != NULL && destroy_p != NULL && free_p != NULL);
+    if (!finish_function(&env, destroy, destroy_body, 1, 3)) {
+        env_free(&env);
+        return 1;
+    }
+    cg_ir_function_t *owner = add_function(&env, "owner", true);
+    cg_ir_variable_t *owner_p = add_local(&env, owner, "p", env.ptr_type, 7);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, owner_p, 7);
+    cg_ir_stmt_t *destroy_call = call_stmt(&env, "destroy", var_ref(&env, owner_p, 8), 8);
+    cg_ir_stmt_t *owner_body[2] = {alloc, destroy_call};
+    CG_TEST_ASSERT(runner,
+                   owner != NULL && owner_p != NULL && alloc != NULL && destroy_call != NULL);
+    if (!finish_function(&env, owner, owner_body, 2, 6) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    cg_sum_solution_t *second =
+        cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, env.resources);
+    CG_TEST_ASSERT(runner, second != NULL);
+    if (second == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    bool equal = summaries_equal(env.summaries, second);
+    cg_sum_solution_free(second);
+    CG_TEST_ASSERT(runner, equal);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Scan integration: the summaries unlink the caller-side leak --- */
+
+static int test_scan_suppression(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void destroy(void *p) { free(p); } */
+    cg_ir_function_t *destroy = add_function(&env, "destroy", true);
+    cg_ir_variable_t *destroy_p = add_param(&env, destroy, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, destroy_p, 4), 4);
+    cg_ir_stmt_t *destroy_body[1] = {free_p};
+    CG_TEST_ASSERT(runner, destroy != NULL && destroy_p != NULL && free_p != NULL);
+    if (!finish_function(&env, destroy, destroy_body, 1, 3)) {
+        env_free(&env);
+        return 1;
+    }
+    /* void owner(void) { void *p = malloc(10); destroy(p); } */
+    cg_ir_function_t *owner = add_function(&env, "owner", true);
+    cg_ir_variable_t *owner_p = add_local(&env, owner, "p", env.ptr_type, 7);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, owner_p, 7);
+    cg_ir_stmt_t *destroy_call = call_stmt(&env, "destroy", var_ref(&env, owner_p, 8), 8);
+    cg_ir_stmt_t *owner_body[2] = {alloc, destroy_call};
+    CG_TEST_ASSERT(runner,
+                   owner != NULL && owner_p != NULL && alloc != NULL && destroy_call != NULL);
+    if (!finish_function(&env, owner, owner_body, 2, 6) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* Without summaries the resource reads as leaked at the caller's exit. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1 &&
+                               plain->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(plain);
+    /* With summaries the call-site consumption unlinks the leak. */
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Scan integration: the escape via the return unlinks the factory's
+ * own leak (a value-position allocation returned to the caller) --- */
+
+static int test_scan_escape_suppression(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void *create(void) { void *p = malloc(10); return p; } */
+    cg_ir_function_t *create = add_function(&env, "create", true);
+    cg_ir_variable_t *local_p = add_local(&env, create, "p", env.ptr_type, 4);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, local_p, 4);
+    cg_ir_stmt_t *ret = return_stmt(&env, var_ref(&env, local_p, 5), 5);
+    CG_TEST_ASSERT(runner, create != NULL && local_p != NULL && alloc != NULL && ret != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc, ret};
+    if (!finish_function(&env, create, body_stmts, 2, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* Without summaries the returned allocation reads as leaked at the
+     * factory's exit. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1 &&
+                               plain->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(plain);
+    /* With summaries the escape via the return unlinks the leak. */
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Scan integration: cross-function use-after-free --- */
+
+static int test_scan_interproc_uaf(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void destroy(void *p) { free(p); } */
+    cg_ir_function_t *destroy = add_function(&env, "destroy", true);
+    cg_ir_variable_t *destroy_p = add_param(&env, destroy, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, destroy_p, 4), 4);
+    cg_ir_stmt_t *destroy_body[1] = {free_p};
+    CG_TEST_ASSERT(runner, destroy != NULL && destroy_p != NULL && free_p != NULL);
+    if (!finish_function(&env, destroy, destroy_body, 1, 3)) {
+        env_free(&env);
+        return 1;
+    }
+    /* void uaf(void) { void *p = malloc(10); destroy(p); *p = 1; } */
+    cg_ir_function_t *user = add_function(&env, "uaf", true);
+    cg_ir_variable_t *user_p = add_local(&env, user, "p", env.ptr_type, 7);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, user_p, 7);
+    cg_ir_stmt_t *destroy_call = call_stmt(&env, "destroy", var_ref(&env, user_p, 8), 8);
+    cg_ir_stmt_t *use = deref_assign(&env, user_p, 9);
+    CG_TEST_ASSERT(runner, user != NULL && user_p != NULL && alloc != NULL &&
+                               destroy_call != NULL && use != NULL);
+    cg_ir_stmt_t *user_body[3] = {alloc, destroy_call, use};
+    if (!finish_function(&env, user, user_body, 3, 6) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* Without summaries the cross-function release is invisible: the
+     * allocation reads as leaked at the function's exit. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1 &&
+                               plain->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(plain);
+    /* With summaries: the use follows the consuming call in one block —
+     * Proven under model — and the leak is unlinked by the consumption. */
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 1 &&
+                               linked->findings[0].kind == CG_DIAG_USE_AFTER_FREE &&
+                               linked->findings[0].confidence == CG_DIAG_PROVEN);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Explanations --- */
+
+static int test_explain(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* destroy(void *p){free(p);} + owner(void){p=malloc(10); destroy(p);} +
+     * create(void){return malloc(10);} */
+    cg_ir_function_t *destroy = add_function(&env, "destroy", true);
+    cg_ir_variable_t *destroy_p = add_param(&env, destroy, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, destroy_p, 4), 4);
+    cg_ir_stmt_t *destroy_body[1] = {free_p};
+    CG_TEST_ASSERT(runner, destroy != NULL && destroy_p != NULL && free_p != NULL);
+    if (!finish_function(&env, destroy, destroy_body, 1, 3)) {
+        env_free(&env);
+        return 1;
+    }
+    cg_ir_function_t *owner = add_function(&env, "owner", true);
+    cg_ir_variable_t *owner_p = add_local(&env, owner, "p", env.ptr_type, 7);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, owner_p, 7);
+    cg_ir_stmt_t *destroy_call = call_stmt(&env, "destroy", var_ref(&env, owner_p, 8), 8);
+    cg_ir_stmt_t *owner_body[2] = {alloc, destroy_call};
+    CG_TEST_ASSERT(runner,
+                   owner != NULL && owner_p != NULL && alloc != NULL && destroy_call != NULL);
+    if (!finish_function(&env, owner, owner_body, 2, 6)) {
+        env_free(&env);
+        return 1;
+    }
+    cg_ir_function_t *create = add_function(&env, "create", true);
+    cg_ir_expr_t *create_alloc = alloc_call(&env, 11);
+    cg_ir_stmt_t *create_ret = return_stmt(&env, create_alloc, 11);
+    cg_ir_stmt_t *create_body[1] = {create_ret};
+    CG_TEST_ASSERT(runner, create != NULL && create_alloc != NULL && create_ret != NULL);
+    if (!finish_function(&env, create, create_body, 1, 10) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    char *destroy_text = cg_sum_explain(env.summaries, 0);
+    CG_TEST_ASSERT(runner, destroy_text != NULL);
+    if (destroy_text == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT_STR_CONTAINS(runner, destroy_text, "Function destroy:");
+    CG_TEST_ASSERT_STR_CONTAINS(runner, destroy_text, "parameter 0: released by free at");
+    free(destroy_text);
+    char *owner_text = cg_sum_explain(env.summaries, 1);
+    CG_TEST_ASSERT(runner, owner_text != NULL);
+    if (owner_text == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT_STR_CONTAINS(runner, owner_text,
+                                "may release resource 0 through destroy parameter 0");
+    free(owner_text);
+    char *create_text = cg_sum_explain(env.summaries, 2);
+    CG_TEST_ASSERT(runner, create_text != NULL);
+    if (create_text == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT_STR_CONTAINS(runner, create_text, "returns a newly allocated resource");
+    free(create_text);
+    CG_TEST_ASSERT(runner, cg_sum_explain(env.summaries, 9) == NULL);
+    env_free(&env);
+    return 0;
+}
+
+int main(void) {
+    cg_test_runner_t runner = {0, 0, 0};
+
+    CG_TEST_RUN(&runner, test_invalid_input);
+    CG_TEST_RUN(&runner, test_direct_release);
+    CG_TEST_RUN(&runner, test_alias_release);
+    CG_TEST_RUN(&runner, test_reassign_kills_incoming);
+    CG_TEST_RUN(&runner, test_conditional_release);
+    CG_TEST_RUN(&runner, test_loop_release);
+    CG_TEST_RUN(&runner, test_read_borrow);
+    CG_TEST_RUN(&runner, test_multi_param);
+    CG_TEST_RUN(&runner, test_owned_return);
+    CG_TEST_RUN(&runner, test_owned_return_copy);
+    CG_TEST_RUN(&runner, test_borrowed_return_not_owned);
+    CG_TEST_RUN(&runner, test_forwarded_consumption);
+    CG_TEST_RUN(&runner, test_chain_return);
+    CG_TEST_RUN(&runner, test_external_call_no_consume);
+    CG_TEST_RUN(&runner, test_call_release_linkage);
+    CG_TEST_RUN(&runner, test_recursive_body_local);
+    CG_TEST_RUN(&runner, test_determinism);
+    CG_TEST_RUN(&runner, test_scan_suppression);
+    CG_TEST_RUN(&runner, test_scan_escape_suppression);
+    CG_TEST_RUN(&runner, test_scan_interproc_uaf);
+    CG_TEST_RUN(&runner, test_explain);
+
+    (void)printf("unit_summaries: %d/%d passed\n", runner.passed, runner.total);
+    return runner.failed == 0 ? 0 : 1;
+}
+// NOLINTEND(readability-function-cognitive-complexity)
