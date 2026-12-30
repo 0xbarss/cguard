@@ -429,6 +429,10 @@ typedef enum cg_pt_effect_kind {
  * the operation may have acted upon (freed or replaced) at some program
  * point. Effects accumulate monotonically over the solve (may semantics):
  * an effect names one possible action on one object, not a per-path proof.
+ * Each effect carries the program location it was resolved at: the
+ * borrowed operation call and the function/block the resolving transfer
+ * ran in (an operation belongs to exactly one block, so the location is
+ * stable across re-transfers).
  */
 typedef struct cg_pt_effect {
     cg_pt_effect_kind_t kind;
@@ -440,6 +444,12 @@ typedef struct cg_pt_effect {
     size_t result_object;
     /* Source-location span of the operation site. */
     cg_ir_span_t site;
+    /* Borrowed call expression of the modeled operation. */
+    const cg_ir_expr_t *call;
+    /* Borrowed function the operation was resolved in and the block index
+     * within that function: the operation's program location. */
+    const cg_ir_function_t *function;
+    size_t block;
 } cg_pt_effect_t;
 
 /*

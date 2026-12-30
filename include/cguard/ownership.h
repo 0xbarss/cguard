@@ -2,6 +2,7 @@
 #define CGUARD_OWNERSHIP_H
 
 #include "cguard/analysis.h"
+#include "cguard/cfg.h"
 #include "cguard/ir.h"
 
 #include <stdbool.h>
@@ -189,5 +190,218 @@ size_t cg_resource_variable_count(const cg_resource_solution_t *solution,
  */
 const cg_resource_t *cg_resource_variable_at(const cg_resource_solution_t *solution,
                                              const cg_ir_variable_t *variable, size_t position);
+
+/* --- Ownership inference --- */
+
+/*
+ * The lifecycle state of a resource at a program point, inferred over CFG
+ * paths. The inference tracks may-facts (some path) and all-paths facts as
+ * separate dimensions, so a release on one branch does not collapse into a
+ * release on every path: a resource released on one conditional path and
+ * live on another is POSSIBLY_FREED at their join, while a resource every
+ * path released is FREED.
+ *
+ * Pointer assignment is not ownership transfer: copying a pointer creates an
+ * alias (both pointers reference the resource), never a MOVED state. The
+ * modeled ownership transfer is the realloc replacement, which moves the
+ * allocation's lifetime to its successor.
+ */
+typedef enum cg_own_lifecycle {
+    /* Not analyzed: invalid input, or the function has no CFG. */
+    CG_OWN_LIFECYCLE_UNKNOWN = 0,
+    /* No path reaching the point passed the allocation. */
+    CG_OWN_LIFECYCLE_UNALLOCATED,
+    /* Allocated on some path; not released or moved on any path. */
+    CG_OWN_LIFECYCLE_LIVE,
+    /* Released on some, not all, paths (a conditional free). */
+    CG_OWN_LIFECYCLE_POSSIBLY_FREED,
+    /* Released on every path reaching the point. */
+    CG_OWN_LIFECYCLE_FREED,
+    /* Replaced on some, not all, paths (a conditional realloc). */
+    CG_OWN_LIFECYCLE_POSSIBLY_MOVED,
+    /* Replaced on every path reaching the point. */
+    CG_OWN_LIFECYCLE_MOVED,
+} cg_own_lifecycle_t;
+
+/*
+ * The path facts behind a resource's lifecycle state at one program point.
+ * May-dimensions (`allocated`, `released`, `moved`) accumulate over merged
+ * paths with OR semantics; all-paths dimensions (`released_all`,
+ * `moved_all`) accumulate with AND semantics over a block's predecessors,
+ * so a path that skipped a release keeps the all-paths dimension clear.
+ * A skipped release survives every merge because all predecessor chains
+ * reach the CFG entry, whose facts carry no release before it: a loop back
+ * edge cannot launder the skipped path's release into a definite one.
+ */
+typedef struct cg_own_facts {
+    /* Some path reaching the point passed the allocation. */
+    bool allocated;
+    /* Some path released the resource (free). */
+    bool released;
+    /* Every path reaching the point released the resource. */
+    bool released_all;
+    /* Some path replaced the allocation (realloc). */
+    bool moved;
+    /* Every path reaching the point replaced the allocation. */
+    bool moved_all;
+} cg_own_facts_t;
+
+/*
+ * A recorded ownership transition: the provenance of a resource's release
+ * or replacement — which modeled operation acted on it and where. Recorded
+ * once per (operation, resource) from the points-to solution's resolved
+ * effects; effects over non-resource objects record nothing.
+ */
+typedef enum cg_own_transition_kind {
+    /* The operation released the resource (free). */
+    CG_OWN_TRANSITION_RELEASED = 0,
+    /* The operation replaced the allocation (realloc). */
+    CG_OWN_TRANSITION_REPLACED,
+} cg_own_transition_kind_t;
+
+typedef struct cg_own_transition {
+    cg_own_transition_kind_t kind;
+    /* Borrowed call expression of the modeled operation. */
+    const cg_ir_expr_t *operation;
+    /* Source-location span of the operation site. */
+    cg_ir_span_t site;
+    /* Module function index the operation was resolved in and the block
+     * index within it: the operation's program location. Explanations use
+     * it to scope the recorded transitions to the operations that can
+     * reach the queried program point. */
+    size_t function;
+    size_t block;
+} cg_own_transition_t;
+
+/*
+ * The ownership inference over one resource solution's CFGs: per-program-point
+ * path facts for every resource, the recorded transitions, and the queries
+ * and explanations built from them.
+ *
+ * All solution data borrows the resource solution, the points-to solution,
+ * and the CFGs; everything remains valid until cg_own_solution_free is
+ * called. `facts` holds one cg_own_facts_t per (block, resource), flat
+ * indexed as facts[(function_block_offset + block) * resource_count +
+ * resource_index], in function order like the points-to flow states.
+ *
+ * Known limitations (documented boundaries of this layer):
+ *  - States answer at block granularity: the facts of a block describe its
+ *    exit (the state after the block's statements). Statement-precise
+ *    queries come with per-statement path tracking.
+ *  - Resource identities are per allocation call site: loop iterations of
+ *    one site share the site's resource, so a per-iteration lifecycle is not
+ *    distinguished.
+ *  - The all-paths dimensions summarize the block-resolved may-effects: an
+ *    operation recorded at a block promotes the all-paths dimension. When an
+ *    operation's action depends on merged path states within a block (an
+ *    exotic loop pattern), the all-paths dimension can overclaim definite
+ *    release; diagnostics should treat may-release as the conservative
+ *    direction.
+ *  - Releases of values that are not resources change no facts (the effect
+ *    still names the object; the resource model documents the boundary).
+ *  - Each function is analyzed in isolation (the points-to flow contract):
+ *    a resource allocated in one function and released in another is unlinked
+ *    until interprocedural flow arrives.
+ *  - Unreachable code (blocks no path reaches) keeps the bottom facts plus
+ *    whatever its own statements contribute; no path-based conclusion is
+ *    drawn for it.
+ */
+typedef struct cg_own_solution {
+    /* Borrowed module the inference was built from. */
+    const cg_ir_module_t *module;
+    /* Borrowed resource solution the inference was built from. */
+    const cg_resource_solution_t *resources;
+    /* Borrowed flow-sensitive points-to solution behind the resources. */
+    const cg_pt_flow_solution_t *points_to;
+    /* Borrowed per-function CFGs, indexed like module functions (NULL
+     * entries allowed for functions without a CFG). */
+    const cg_cfg_t *const *cfgs;
+    size_t cfg_count;
+    /* Per-program-point path facts (flat layout above); NULL when there are
+     * no resources or no blocks. */
+    cg_own_facts_t *facts;
+    /* Recorded transitions in effect order, grouped by the resource they
+     * act upon: resource `i` owns transitions
+     * [transition_offsets[i], transition_offsets[i + 1]). */
+    cg_own_transition_t *transitions;
+    size_t *transition_offsets;
+    size_t transition_count;
+    /* Always true for successfully solved instances: the fact lattice is
+     * finite and the transfer monotone, so the fixed point is always
+     * reached. */
+    bool converged;
+} cg_own_solution_t;
+
+/*
+ * Builds the ownership inference over `resources`: a forward worklist over
+ * each function's CFG computes per-block path facts for every resource from
+ * the block's statements (allocation sites) and the points-to solution's
+ * resolved effects (releases and replacements), merging predecessors at
+ * branch joins.
+ *
+ * Returns NULL when `resources` is NULL, its points-to solution is NULL, or
+ * memory allocation fails.
+ */
+cg_own_solution_t *cg_own_solve(const cg_resource_solution_t *resources);
+
+/* Releases solution-owned storage; the resource solution, points-to
+ * solution, and CFGs stay owned by their creators. */
+void cg_own_solution_free(cg_own_solution_t *solution);
+
+/*
+ * The lifecycle state of the resource at `resource_index` at the end of
+ * `block` in function `function` (a module function index): the state after
+ * the block's statements. Returns CG_OWN_LIFECYCLE_UNKNOWN for invalid
+ * input, an out-of-range identity, or a function without a CFG.
+ */
+cg_own_lifecycle_t cg_own_state_at(const cg_own_solution_t *solution, size_t resource_index,
+                                   size_t function, size_t block);
+
+/* The path facts of the resource at `resource_index` at the end of `block`
+ * in function `function`, or NULL for invalid input. */
+const cg_own_facts_t *cg_own_facts_at(const cg_own_solution_t *solution, size_t resource_index,
+                                      size_t function, size_t block);
+
+/* Number of recorded transitions of the resource at `resource_index`. */
+size_t cg_own_transition_count(const cg_own_solution_t *solution, size_t resource_index);
+
+/*
+ * Returns the transition at `position` among the resource's recorded
+ * transitions (in effect order), or NULL for invalid input or an
+ * out-of-range position.
+ */
+const cg_own_transition_t *cg_own_transition_at(const cg_own_solution_t *solution,
+                                                size_t resource_index, size_t position);
+
+/*
+ * Number of pointer variables that may reference the resource at `resource_index`
+ * at the end of `block` in function `function`: every variable whose
+ * points-to set at the point contains the resource's object (alias-aware —
+ * every holder of the resource counts, the allocation receiver and its
+ * aliases alike).
+ */
+size_t cg_own_holder_count(const cg_own_solution_t *solution, size_t resource_index,
+                           size_t function, size_t block);
+
+/*
+ * Returns the variable at `position` among the resource's holders at the
+ * program point (node order), or NULL for invalid input or an out-of-range
+ * position.
+ */
+const cg_ir_variable_t *cg_own_holder_at(const cg_own_solution_t *solution, size_t resource_index,
+                                         size_t function, size_t block, size_t position);
+
+/*
+ * A human-readable explanation of the inferred relationship between the
+ * resource at `resource_index` and the program point (`function`/`block`):
+ * the allocation site, the lifecycle state with its path certainty, the
+ * recorded transitions with their operation sites, and the pointers that
+ * may reference the resource.
+ *
+ * Returns the owned explanation string (free with free()), or NULL for
+ * invalid input or memory allocation failure.
+ */
+char *cg_own_explain(const cg_own_solution_t *solution, size_t resource_index, size_t function,
+                     size_t block);
 
 #endif /* CGUARD_OWNERSHIP_H */

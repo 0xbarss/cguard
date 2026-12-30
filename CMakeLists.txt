@@ -90,6 +90,7 @@ endif()
 add_library(cguard_core STATIC
     src/analysis/alias/alias.c
     src/analysis/dataflow/dataflow.c
+    src/analysis/ownership/inference.c
     src/analysis/ownership/resources.c
     src/analysis/points_to/points_to.c
     src/analysis/points_to/points_to_build.c
@@ -194,6 +195,10 @@ if(BUILD_TESTING)
     add_executable(cguard_unit_resource_test tests/unit/test_resources.c)
     target_link_libraries(cguard_unit_resource_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_resource_test COMMAND cguard_unit_resource_test)
+
+    add_executable(cguard_unit_ownership_test tests/unit/test_ownership.c)
+    target_link_libraries(cguard_unit_ownership_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_ownership_test COMMAND cguard_unit_ownership_test)
 
     add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
     target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)

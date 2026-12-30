@@ -54,6 +54,9 @@
  * list, and each block's range in the builder's modeled-operation events. */
 typedef struct cg_pt_flow_function {
     const cg_cfg_t *cfg;
+    /* Borrowed function the CFG was built from (NULL without a CFG); the
+     * program location effects resolved in this function carry it. */
+    const cg_ir_function_t *function;
     /* Offset of this function's blocks in the flat block indexing. */
     size_t block_offset;
     /* [block_count + 1] offsets into pred_items. */
@@ -564,9 +567,12 @@ static size_t cg_pt_flow_event_result(cg_pt_flow_solver_t *solver, const cg_ir_e
 }
 
 /* Records one effect (operation -> object), deduplicated by event and
- * object: a block's re-transfer must not duplicate facts. */
-static bool cg_pt_flow_record_effect(cg_pt_flow_solver_t *solver, size_t event_index,
-                                     const cg_pt_event_t *event, size_t object) {
+ * object: a block's re-transfer must not duplicate facts. The effect
+ * carries the resolving transfer's program location (function and block). */
+static bool cg_pt_flow_record_effect(cg_pt_flow_solver_t *solver,
+                                     const cg_pt_flow_function_t *flow_func, size_t block,
+                                     size_t event_index, const cg_pt_event_t *event,
+                                     size_t object) {
     for (size_t idx = 0; idx < solver->effect_key_count; idx++) {
         if (solver->effect_keys[idx].event == event_index &&
             solver->effect_keys[idx].object == object) {
@@ -600,6 +606,9 @@ static bool cg_pt_flow_record_effect(cg_pt_flow_solver_t *solver, size_t event_i
                                 ? CG_PT_NO_INDEX
                                 : cg_pt_flow_event_result(solver, event->call);
     effect->site = event->site;
+    effect->call = event->call;
+    effect->function = flow_func->function;
+    effect->block = block;
     solution->effect_count++;
     solver->effect_keys[solution->effect_count - 1] = (cg_pt_effect_key_t){event_index, object};
     solver->effect_key_count = solution->effect_count;
@@ -613,7 +622,9 @@ static bool cg_pt_flow_record_effect(cg_pt_flow_solver_t *solver, size_t event_i
  * lowered into a probe constraint so the contribution shares the constraint
  * evaluation path.
  */
-static bool cg_pt_flow_apply_event(cg_pt_flow_solver_t *solver, size_t event_index) {
+static bool cg_pt_flow_apply_event(cg_pt_flow_solver_t *solver,
+                                   const cg_pt_flow_function_t *flow_func, size_t block,
+                                   size_t event_index) {
     const cg_pt_event_t *event = &solver->builder->events[event_index];
     cg_pt_constraint_t probe;
     memset(&probe, 0, sizeof(probe));
@@ -651,7 +662,7 @@ static bool cg_pt_flow_apply_event(cg_pt_flow_solver_t *solver, size_t event_ind
         return false;
     }
     for (size_t idx = 0; idx < solver->event_scratch->count; idx++) {
-        if (!cg_pt_flow_record_effect(solver, event_index, event,
+        if (!cg_pt_flow_record_effect(solver, flow_func, block, event_index, event,
                                       solver->event_scratch->items[idx])) {
             return false;
         }
@@ -673,7 +684,7 @@ static bool cg_pt_flow_apply_block(cg_pt_flow_solver_t *solver,
     for (size_t idx = flow_func->constraint_offsets[block];
          idx < flow_func->constraint_offsets[block + 1]; idx++) {
         while (event < event_end && solver->builder->events[event].mark <= idx) {
-            if (!cg_pt_flow_apply_event(solver, event)) {
+            if (!cg_pt_flow_apply_event(solver, flow_func, block, event)) {
                 return false;
             }
             event++;
@@ -684,7 +695,7 @@ static bool cg_pt_flow_apply_block(cg_pt_flow_solver_t *solver,
     }
     /* Events recorded after the block's last constraint. */
     while (event < event_end) {
-        if (!cg_pt_flow_apply_event(solver, event)) {
+        if (!cg_pt_flow_apply_event(solver, flow_func, block, event)) {
             return false;
         }
         event++;
@@ -947,9 +958,11 @@ static bool cg_pt_flow_prepare(cg_pt_flow_solver_t *solver) {
     /* Block offsets for flat worklist indexing. */
     size_t offset = 0;
     for (size_t idx = 0; idx < function_count; idx++) {
-        solver->functions[idx].cfg = solution->cfgs != NULL ? solution->cfgs[idx] : NULL;
+        const cg_cfg_t *cfg = solution->cfgs != NULL ? solution->cfgs[idx] : NULL;
+        solver->functions[idx].cfg = cfg;
+        solver->functions[idx].function = cfg != NULL ? cfg->function : NULL;
         solver->functions[idx].block_offset = offset;
-        offset += solution->cfgs[idx] != NULL ? solution->cfgs[idx]->block_count : 0;
+        offset += cfg != NULL ? cfg->block_count : 0;
     }
     solver->total_blocks = offset;
 
