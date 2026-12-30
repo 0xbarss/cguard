@@ -90,6 +90,7 @@ endif()
 add_library(cguard_core STATIC
     src/analysis/alias/alias.c
     src/analysis/dataflow/dataflow.c
+    src/analysis/memory_safety/detectors.c
     src/analysis/ownership/inference.c
     src/analysis/ownership/resources.c
     src/analysis/points_to/points_to.c
@@ -98,6 +99,7 @@ add_library(cguard_core STATIC
     src/cfg/cfg.c
     src/cfg/callgraph.c
     src/cli/cli.c
+    src/diagnostics/diagnostic.c
     src/frontend/ast.c
     src/frontend/ast_extract.c
     src/frontend/frontend.c
@@ -199,6 +201,20 @@ if(BUILD_TESTING)
     add_executable(cguard_unit_ownership_test tests/unit/test_ownership.c)
     target_link_libraries(cguard_unit_ownership_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_ownership_test COMMAND cguard_unit_ownership_test)
+
+    add_executable(cguard_unit_memory_safety_test tests/unit/test_memory_safety.c)
+    target_link_libraries(cguard_unit_memory_safety_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_memory_safety_test COMMAND cguard_unit_memory_safety_test)
+
+    add_executable(cguard_regression_memory_safety_test
+        tests/regression/test_memory_safety_regression.c)
+    target_link_libraries(cguard_regression_memory_safety_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_regression_memory_safety_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/fixtures"
+    )
+    add_test(NAME cguard_regression_memory_safety_test
+        COMMAND cguard_regression_memory_safety_test)
 
     add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
     target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)
