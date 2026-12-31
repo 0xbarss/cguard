@@ -36,26 +36,37 @@
 /* --- Allocation and release primitives --- */
 
 /*
- * The allocation primitives the resource model recognizes. The recognized
- * set is fixed here; configurable allocators are a library-model concern.
+ * The allocation primitives the resource model recognizes. The three fixed
+ * primitives carry dedicated recognition (their kinds drive engine semantics
+ * — the realloc replacement); library models registered in the contract
+ * registry (cguard/contracts.h) extend the recognized set: a contract whose
+ * return is owned makes its call an allocation primitive of the OTHER kind.
  */
 typedef enum cg_resource_alloc_kind {
     CG_RESOURCE_ALLOC_MALLOC = 0,
     CG_RESOURCE_ALLOC_CALLOC,
     CG_RESOURCE_ALLOC_REALLOC,
+    /* An allocation primitive from a library model (an owned-return
+     * contract); the contract identifies the function. */
+    CG_RESOURCE_ALLOC_OTHER,
 } cg_resource_alloc_kind_t;
 
 /*
- * Recognizes `call` as one of the modeled allocation primitives. Recognition
- * requires a plain function-reference callee (casts and function pointers do
- * not resolve); the match is on the exact function name. Returns true and
- * writes the kind when `call` is a recognized allocation; false otherwise
- * (including invalid input).
+ * Recognizes `call` as one of the modeled allocation primitives: the fixed
+ * primitives first, then the built-in contract models with an owned return.
+ * Recognition requires a plain function-reference callee (casts and function
+ * pointers do not resolve); the match is on the exact function name. Returns
+ * true and writes the kind when `call` is a recognized allocation; false
+ * otherwise (including invalid input).
  */
 bool cg_resource_call_alloc_kind(const cg_ir_expr_t *call, cg_resource_alloc_kind_t *kind);
 
-/* True when `call` is the modeled release primitive `free` (same recognition
- * rules as cg_resource_call_alloc_kind). */
+/*
+ * True when `call` is a modeled release primitive: the fixed `free`, or a
+ * built-in contract model with a consumed parameter (the callee takes
+ * ownership of the argument, releasing the caller's resource). Same
+ * recognition rules as cg_resource_call_alloc_kind.
+ */
 bool cg_resource_call_is_release(const cg_ir_expr_t *call);
 
 /* --- Ownership states --- */

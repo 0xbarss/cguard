@@ -1,0 +1,5 @@
+[analysis]
+mode = "checked"
+
+[functions.f]
+return = "shared"

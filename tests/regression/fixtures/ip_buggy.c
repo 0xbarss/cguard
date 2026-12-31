@@ -29,3 +29,20 @@ void bug_interproc_uaf_same_block(void) {
     destroy_buffer(p);
     *(int *)p = 3;
 }
+
+char *strdup(const char *s);
+void *memcpy(void *dst, const void *src, unsigned long n);
+
+/* A library model: the strdup result carries a resource identity, and nothing
+   releases it before the exit. */
+void bug_strdup_leak(void) {
+    char *p = strdup("buffer");
+    *(int *)p = 1;
+}
+
+/* A borrow model: memcpy's pointer parameters are borrowed, so the argument
+   no longer escapes to the call — the unreleased allocation is flagged. */
+void bug_memcpy_leak(void) {
+    void *p = malloc(4);
+    memcpy(p, p, 4);
+}

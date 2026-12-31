@@ -169,6 +169,8 @@ static const expected_finding_t buggy_expected[] = {
     {"bug_interproc_leak", CG_DIAG_MEMORY_LEAK, CG_DIAG_POTENTIAL, 15},
     {"bug_interproc_uaf", CG_DIAG_USE_AFTER_FREE, CG_DIAG_POTENTIAL, 24},
     {"bug_interproc_uaf_same_block", CG_DIAG_USE_AFTER_FREE, CG_DIAG_PROVEN, 30},
+    {"bug_strdup_leak", CG_DIAG_MEMORY_LEAK, CG_DIAG_POTENTIAL, 39},
+    {"bug_memcpy_leak", CG_DIAG_MEMORY_LEAK, CG_DIAG_POTENTIAL, 46},
 };
 
 /* Matches one expected finding against the report (greedy, each report

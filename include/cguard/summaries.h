@@ -40,7 +40,13 @@
  *    resolve to a module function (external names, indirect calls whose
  *    target set is empty or incomplete, unclassifiable callee
  *    expressions). They record explicit uncertainty: no consumption is
- *    modeled for them, and their pointer arguments may escape.
+ *    modeled for them, and their pointer arguments may escape. A built-in
+ *    contract model (cguard/contracts.h) resolves the ownership behavior of
+ *    a contracted external call — one without a module declaration or a call
+ *    to a declaration (which carries no body facts): such a call records no
+ *    unresolved call site, and arguments passed to its contracted parameters
+ *    keep their default uncertainty (borrowed parameters neither escape nor
+ *    consume).
  *
  * Inference mechanics (the may-hold analysis): each function body is walked
  * over its CFG with a per-variable set of abstract value sources — the
@@ -91,9 +97,13 @@
  *    by another function (or stored into a global) does not contribute, so
  *    calls through such pointers stay unresolved.
  *  - Calls to functions without a body (external names) carry no summary:
- *    their parameters are not consumption-modeled here. Library models cover
- *    them; unresolved calls record the uncertainty and escape their pointer
- *    arguments.
+ *    their parameters are not consumption-modeled here. The built-in library
+ *    models cover the common standard-library functions (an owned return
+ *    makes the call an allocation primitive, a consumed parameter a release
+ *    primitive, and borrowed parameters keep the call from escaping or
+ *    consuming the arguments passed there); every other external call records
+ *    the uncertainty and escapes its pointer arguments. User-defined library
+ *    models are a configuration concern the analysis does not read yet.
  *  - Assignments from expressions the analysis does not classify (arbitrary
  *    calls, dereference loads, binary operations) give the target no sources;
  *    an unclassifiable value simply holds no tracked source.

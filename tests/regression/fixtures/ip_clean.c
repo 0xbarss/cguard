@@ -4,6 +4,8 @@
    here is correct under the modeled semantics and requires zero findings. */
 void *malloc(unsigned long size);
 void free(void *ptr);
+char *strdup(const char *s);
+void *memcpy(void *dst, const void *src, unsigned long n);
 
 void *create_buffer(void) {
     return malloc(64);
@@ -109,4 +111,22 @@ void clean_unresolved_user(void) {
     void *p = malloc(4);
     take_unknown(0, p);
     free(p);
+}
+
+/* A library model: the strdup result carries a resource identity (the
+   contract's owned return), and the caller releases it. */
+void clean_strdup_user(void) {
+    char *p = strdup("buffer");
+    *(int *)p = 1;
+    free(p);
+}
+
+/* A borrow model: memcpy's pointer parameters are borrowed, so the caller's
+   resources neither escape to nor are consumed by the call. */
+void clean_memcpy_user(void) {
+    void *a = malloc(8);
+    void *b = strdup("xy");
+    memcpy(a, b, 2);
+    free(a);
+    free(b);
 }

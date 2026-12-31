@@ -758,6 +758,94 @@ static bool has_param_evidence(const cg_sum_solution_t *summaries, size_t functi
     return false;
 }
 
+/* --- Library models: the built-in contracts make the common standard
+ * library calls first-class instead of unmodeled boundaries --- */
+
+/* void *make_name(void) { void *p = strdup("x"); return p; } — the strdup
+ * result carries a resource (the contract's owned return), so the return is
+ * owned through it. */
+static int test_strdup_owned_return(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    cg_ir_function_t *func = add_function(&env, "make_name", true);
+    cg_ir_variable_t *local_p = add_local(&env, func, "p", env.ptr_type, 3);
+    cg_ir_expr_t *strdup_args[1] = {int_const(&env, 0, 4)};
+    cg_ir_expr_t *strdup_call = call_fn(&env, "strdup", strdup_args, 1, 4);
+    cg_ir_stmt_t *strdup_assign =
+        strdup_call != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_p, 4), strdup_call, span_on_line(4))
+            : NULL;
+    cg_ir_stmt_t *return_p = return_stmt(&env, var_ref(&env, local_p, 5), 5);
+    CG_TEST_ASSERT(runner, func != NULL && local_p != NULL && strdup_call != NULL &&
+                               strdup_assign != NULL && return_p != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {strdup_assign, return_p};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_returns_owned(env.summaries, 0));
+    CG_TEST_ASSERT(runner, cg_sum_return_count(env.summaries, 0) >= 1);
+    env_free(&env);
+    return 0;
+}
+
+/* void copy(void) { void *p = malloc(4); memcpy(p, p, 4); } — the borrowed
+ * parameters keep the call from recording uncertainty and from escaping the
+ * function's own resource. */
+static int test_memcpy_borrow_no_escape(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    cg_ir_function_t *func = add_function(&env, "copy", true);
+    cg_ir_variable_t *local_p = add_local(&env, func, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, local_p, 4);
+    cg_ir_expr_t *args[3] = {
+        var_ref(&env, local_p, 5),
+        var_ref(&env, local_p, 5),
+        int_const(&env, 4, 5),
+    };
+    cg_ir_expr_t *memcpy_call = call_fn(&env, "memcpy", args, 3, 5);
+    cg_ir_stmt_t *memcpy_stmt =
+        memcpy_call != NULL ? cg_ir_stmt_expr(env.module, memcpy_call, span_on_line(5)) : NULL;
+    CG_TEST_ASSERT(runner, func != NULL && local_p != NULL && alloc != NULL &&
+                               memcpy_call != NULL && memcpy_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc, memcpy_stmt};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 0);
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 0) == 0);
+    env_free(&env);
+    return 0;
+}
+
+/* void close_it(void *f) { fclose(f); } — the consumed parameter makes the
+ * call a release primitive: the parameter is released through it. */
+static int test_fclose_releases_param(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    cg_ir_function_t *func = add_function(&env, "close_it", true);
+    cg_ir_variable_t *param_f = add_param(&env, func, "f", env.ptr_type, 3);
+    cg_ir_stmt_t *fclose_stmt = call_stmt(&env, "fclose", var_ref(&env, param_f, 4), 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_f != NULL && fclose_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {fclose_stmt};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, has_param_evidence(env.summaries, 0, 0, CG_SUM_EVIDENCE_RELEASED,
+                                              CG_SUM_NO_FUNCTION, 4));
+    env_free(&env);
+    return 0;
+}
+
 /* --- A recursive function reaches the summary fixed point: the recursive
  * call site forwards once the body-local free is known --- */
 
@@ -1471,6 +1559,9 @@ int main(void) {
     CG_TEST_RUN(&runner, test_indirect_resolved);
     CG_TEST_RUN(&runner, test_indirect_unresolved);
     CG_TEST_RUN(&runner, test_external_escape);
+    CG_TEST_RUN(&runner, test_strdup_owned_return);
+    CG_TEST_RUN(&runner, test_memcpy_borrow_no_escape);
+    CG_TEST_RUN(&runner, test_fclose_releases_param);
     CG_TEST_RUN(&runner, test_mutual_recursion);
     CG_TEST_RUN(&runner, test_determinism);
     CG_TEST_RUN(&runner, test_scan_suppression);

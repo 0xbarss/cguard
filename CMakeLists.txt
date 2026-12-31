@@ -101,6 +101,8 @@ add_library(cguard_core STATIC
     src/cfg/cfg.c
     src/cfg/callgraph.c
     src/cli/cli.c
+    src/config/config.c
+    src/contracts/contracts.c
     src/diagnostics/diagnostic.c
     src/frontend/ast.c
     src/frontend/ast_extract.c
@@ -211,6 +213,18 @@ if(BUILD_TESTING)
     add_executable(cguard_unit_summaries_test tests/unit/test_summaries.c)
     target_link_libraries(cguard_unit_summaries_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_summaries_test COMMAND cguard_unit_summaries_test)
+
+    add_executable(cguard_unit_config_test tests/unit/test_config.c)
+    target_link_libraries(cguard_unit_config_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_unit_config_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
+    add_test(NAME cguard_unit_config_test COMMAND cguard_unit_config_test)
+
+    add_executable(cguard_unit_contracts_test tests/unit/test_contracts.c)
+    target_link_libraries(cguard_unit_contracts_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_contracts_test COMMAND cguard_unit_contracts_test)
 
     add_executable(cguard_regression_summaries_test
         tests/regression/test_summaries_regression.c)

@@ -1,6 +1,7 @@
 #include "cguard/ownership.h"
 
 #include "cguard/analysis.h"
+#include "cguard/contracts.h"
 #include "cguard/ir.h"
 
 #include <stdlib.h>
@@ -18,9 +19,9 @@
  * absorb), and pointer-resource queries over points-to sets.
  */
 
-/* The recognized primitives: the initial allocation set plus the release
- * primitive. The set is fixed here; configurable allocators are a
- * library-model concern. */
+/* The fixed primitives: the initial allocation set plus the release
+ * primitive. Their recognition is dedicated (the kinds drive engine
+ * semantics); the built-in contract models extend the recognized set below. */
 static const char *const ALLOC_NAME_MALLOC = "malloc";
 static const char *const ALLOC_NAME_CALLOC = "calloc";
 static const char *const ALLOC_NAME_REALLOC = "realloc";
@@ -66,12 +67,37 @@ bool cg_resource_call_alloc_kind(const cg_ir_expr_t *call, cg_resource_alloc_kin
         *kind = CG_RESOURCE_ALLOC_REALLOC;
         return true;
     }
+    /* Library models extend the recognized set: a contract whose return is
+     * owned makes the call an allocation primitive. */
+    const cg_contract_t *contract = cg_contract_find_builtin(name);
+    if (contract != NULL && contract->has_return &&
+        contract->return_behavior == CG_CONTRACT_RETURN_OWNED) {
+        *kind = CG_RESOURCE_ALLOC_OTHER;
+        return true;
+    }
     return false;
 }
 
 bool cg_resource_call_is_release(const cg_ir_expr_t *call) {
     const char *name = cg_resource_call_name(call);
-    return name != NULL && strcmp(name, RELEASE_NAME_FREE) == 0;
+    if (name == NULL) {
+        return false;
+    }
+    if (strcmp(name, RELEASE_NAME_FREE) == 0) {
+        return true;
+    }
+    /* A library model with a consumed parameter releases its argument: the
+     * callee takes ownership, so the caller's resource dies with the call. */
+    const cg_contract_t *contract = cg_contract_find_builtin(name);
+    if (contract == NULL) {
+        return false;
+    }
+    for (size_t idx = 0; idx < contract->parameter_count; idx++) {
+        if (contract->parameters[idx].behavior == CG_CONTRACT_PARAM_CONSUME) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* --- Solution building --- */

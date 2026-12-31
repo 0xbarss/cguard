@@ -954,6 +954,8 @@ static const char *cg_own_alloc_kind_name(cg_resource_alloc_kind_t kind) {
         return "calloc";
     case CG_RESOURCE_ALLOC_REALLOC:
         return "realloc";
+    case CG_RESOURCE_ALLOC_OTHER:
+        return "custom allocation";
     }
     return "allocation";
 }

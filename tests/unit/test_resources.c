@@ -294,6 +294,42 @@ static int test_primitive_recognition(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* Library models extend the recognized set: the owned-return contracts
+ * (strdup, fopen) are allocators of the OTHER kind, the consumed-parameter
+ * contract (fclose) is a release primitive, and the borrow-only models
+ * (memcpy) stay neither. */
+static int test_library_model_recognition(cg_test_runner_t *runner) {
+    res_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_expr_t *args[1] = {int_const(&env, 10, 2)};
+    CG_TEST_ASSERT(runner, args[0] != NULL);
+
+    cg_resource_alloc_kind_t kind = CG_RESOURCE_ALLOC_MALLOC;
+    cg_ir_expr_t *strdup_call = call_fn(&env, "strdup", args, 1, 3);
+    cg_ir_expr_t *fopen_call = call_fn(&env, "fopen", args, 1, 4);
+    cg_ir_expr_t *fclose_call = call_fn(&env, "fclose", args, 1, 5);
+    cg_ir_expr_t *memcpy_call = call_fn(&env, "memcpy", args, 1, 6);
+    cg_ir_expr_t *other_call = call_fn(&env, "produce", args, 1, 7);
+    CG_TEST_ASSERT(runner, strdup_call != NULL && fopen_call != NULL && fclose_call != NULL &&
+                               memcpy_call != NULL && other_call != NULL);
+
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(strdup_call, &kind) &&
+                               kind == CG_RESOURCE_ALLOC_OTHER);
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(fopen_call, &kind) &&
+                               kind == CG_RESOURCE_ALLOC_OTHER);
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(fclose_call, &kind));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(memcpy_call, &kind));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(other_call, &kind));
+    CG_TEST_ASSERT(runner, cg_resource_call_is_release(fclose_call));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(strdup_call));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(fopen_call));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(memcpy_call));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(other_call));
+
+    env_free(&env);
+    return 0;
+}
+
 /* `p = malloc(10);` — one MALLOC resource in the initial state. */
 static int test_malloc_resource(cg_test_runner_t *runner) {
     res_env_t env;
@@ -969,6 +1005,7 @@ int main(void) {
     cg_test_runner_t runner = {0};
     CG_TEST_RUN(&runner, test_invalid_input);
     CG_TEST_RUN(&runner, test_primitive_recognition);
+    CG_TEST_RUN(&runner, test_library_model_recognition);
     CG_TEST_RUN(&runner, test_malloc_resource);
     CG_TEST_RUN(&runner, test_distinct_resources);
     CG_TEST_RUN(&runner, test_calloc_resource);

@@ -2,6 +2,7 @@
 
 #include "cguard/analysis.h"
 #include "cguard/cfg.h"
+#include "cguard/contracts.h"
 #include "cguard/escape.h"
 #include "cguard/ir.h"
 #include "cguard/ownership.h"
@@ -29,7 +30,12 @@
  * linkage (the call releases the resource the argument may reference). Calls
  * whose callee stays unknown (external names, indirect calls with an empty or
  * incomplete function-pointer may-set, unclassifiable callee expressions)
- * record an unresolved call site and escape their pointer arguments.
+ * record an unresolved call site and escape their pointer arguments — unless
+ * a built-in contract model covers the callee: a contracted call's ownership
+ * behavior is modeled (its release/alloc recognition happens in the ownership
+ * layer), it records no unresolved call site, and arguments passed to its
+ * contracted parameters neither escape nor consume (borrowed parameters only
+ * read; consumed parameters are handled by the release recognition).
  *
  * The state lives in a fixed bitset (one row of source bits per variable,
  * row-aligned so merges are byte-wise ORs); assignments kill the target row,
@@ -873,11 +879,33 @@ static bool cg_sum_record_unresolved(cg_sum_analysis_t *analysis, const cg_ir_ex
     return cg_sum_record_fact(analysis, &fact);
 }
 
+/* True when the contract declares the argument at `index` (a declared
+ * parameter's behavior is modeled; the argument keeps no default
+ * uncertainty). */
+static bool cg_sum_contract_covers_arg(const cg_contract_t *contract, size_t index) {
+    if (contract == NULL) {
+        return false;
+    }
+    for (size_t idx = 0; idx < contract->parameter_count; idx++) {
+        if (contract->parameters[idx].index == index) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Escapes the function's own resources passed as arguments to an unknown
- * callee. */
+ * callee. A contracted callee's declared parameters keep their default
+ * treatment only for undeclared indices: a borrowed parameter's argument
+ * never escapes (the callee only reads it), and a consumed parameter's
+ * argument is handled by the release recognition before this point. */
 static bool cg_sum_record_external_escapes(cg_sum_analysis_t *analysis, const unsigned char *state,
-                                           const cg_ir_expr_t *call, const char *external_name) {
+                                           const cg_ir_expr_t *call, const char *external_name,
+                                           const cg_contract_t *contract) {
     for (size_t arg_idx = 0; arg_idx < call->as.call.arg_count; arg_idx++) {
+        if (cg_sum_contract_covers_arg(contract, arg_idx)) {
+            continue;
+        }
         cg_sum_escape_context_t ctx;
         memset(&ctx, 0, sizeof(ctx));
         ctx.analysis = analysis;
@@ -897,7 +925,11 @@ static bool cg_sum_record_external_escapes(cg_sum_analysis_t *analysis, const un
  * operation on the incoming values; the forwarding/consumption facts of a
  * call site passing incoming values or own resources to consuming callees
  * (every resolved target of a function pointer, as a may-union); and the
- * uncertainty + argument escapes of a call whose callee stays unknown. */
+ * uncertainty + argument escapes of a call whose callee stays unknown. A
+ * built-in contract model covers an external callee — one without a module
+ * declaration or a call to a declaration (which carries no body facts): the
+ * call records no unresolved call site (its ownership behavior is modeled)
+ * and its contracted parameters keep their arguments from escaping. */
 static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned char *state,
                                     const cg_ir_expr_t *call) {
     cg_resource_alloc_kind_t alloc_kind;
@@ -923,15 +955,30 @@ static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned 
         return false;
     }
     bool unresolved = callee.function_count == 0 || callee.external_name != NULL;
+    const cg_contract_t *contract =
+        callee.external_name != NULL ? cg_contract_find_builtin(callee.external_name) : NULL;
+    const char *contract_name = callee.external_name;
+    /* A call to a declaration resolves to a module function that carries no
+     * body facts; a library model for the name still applies to it. */
+    if (contract == NULL && !unresolved) {
+        for (size_t idx = 0; contract == NULL && idx < callee.function_count; idx++) {
+            const cg_ir_function_t *target =
+                cg_ir_module_function_at(analysis->solution->module, callee.functions[idx]);
+            if (target != NULL && target->body == NULL) {
+                contract = cg_contract_find_builtin(target->name);
+                contract_name = target->name;
+            }
+        }
+    }
     bool succeeded = true;
     for (size_t idx = 0; succeeded && idx < callee.function_count; idx++) {
         succeeded = cg_sum_record_consumption(analysis, state, call, callee.functions[idx]);
     }
-    if (succeeded && unresolved) {
+    if (succeeded && unresolved && contract == NULL) {
         succeeded = cg_sum_record_unresolved(analysis, call, callee.external_name, callee.indirect);
     }
-    if (succeeded && unresolved) {
-        succeeded = cg_sum_record_external_escapes(analysis, state, call, callee.external_name);
+    if (succeeded && (unresolved || contract != NULL)) {
+        succeeded = cg_sum_record_external_escapes(analysis, state, call, contract_name, contract);
     }
     cg_sum_callee_free(&callee);
     return succeeded;
@@ -2707,6 +2754,8 @@ static const char *cg_sum_alloc_kind_name(cg_resource_alloc_kind_t kind) {
         return "calloc";
     case CG_RESOURCE_ALLOC_REALLOC:
         return "realloc";
+    case CG_RESOURCE_ALLOC_OTHER:
+        return "custom allocation";
     }
     return "allocation";
 }

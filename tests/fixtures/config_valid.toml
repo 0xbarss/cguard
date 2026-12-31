@@ -1,0 +1,8 @@
+# A valid configuration document: two function contracts.
+[functions.release_buffer]
+parameters = [
+    { index = 0, behavior = "consume" },
+]
+
+[functions.create_buffer]
+return = "owned"
