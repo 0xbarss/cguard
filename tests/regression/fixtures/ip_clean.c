@@ -56,3 +56,57 @@ void clean_copy_user(void) {
     *(int *)p = 1;
     destroy_buffer(p);
 }
+
+/* An out-parameter factory: the allocation is stored into the caller's
+   object, so it escapes through the parameter and the factory's own exit
+   sees no leak. */
+void create_slot(void **slot) {
+    *slot = malloc(64);
+}
+
+void clean_slot_user(void) {
+    void *p = 0;
+    create_slot(&p);
+    free(p);
+}
+
+/* A dispatch through a function pointer bound within the body resolves to
+   its target: the parameter releases through the call. */
+void dispatch_clean(void *p) {
+    void (*fp)(void *) = destroy_buffer;
+    fp(p);
+}
+
+void clean_indirect_user(void) {
+    void *p = malloc(4);
+    dispatch_clean(p);
+}
+
+/* A recursive consumer: the self call forwards once the body-local frees are
+   known (the component iteration reaches the fixed point). */
+void release_pair(void *a, void *b, int again) {
+    if (again) {
+        release_pair(a, b, 0);
+    }
+    free(a);
+    free(b);
+}
+
+void clean_recurse_user(void) {
+    void *p = malloc(4);
+    void *q = malloc(4);
+    release_pair(p, q, 0);
+}
+
+/* An unbound function pointer stays unresolved: the call records its
+   uncertainty and fabricates no consumption, so the caller's own release
+   below is the only release (and no false finding follows). */
+void take_unknown(void (*fp)(void *), void *p) {
+    fp(p);
+}
+
+void clean_unresolved_user(void) {
+    void *p = malloc(4);
+    take_unknown(0, p);
+    free(p);
+}

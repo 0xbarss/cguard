@@ -1,6 +1,7 @@
 #include "cguard/analysis.h"
 #include "cguard/cfg.h"
 #include "cguard/diagnostic.h"
+#include "cguard/escape.h"
 #include "cguard/ir.h"
 #include "cguard/memory_safety.h"
 #include "cguard/ownership.h"
@@ -662,7 +663,8 @@ static int test_chain_return(cg_test_runner_t *runner) {
     return 0;
 }
 
-/* --- A call to a name the module does not define consumes nothing --- */
+/* --- A call to a name the module does not define consumes nothing and
+ * records its uncertainty --- */
 
 static int test_external_call_no_consume(cg_test_runner_t *runner) {
     sum_env_t env;
@@ -680,6 +682,14 @@ static int test_external_call_no_consume(cg_test_runner_t *runner) {
         return 1;
     }
     CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 0));
+    /* The parameter argument is not an own resource: no escape. */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 0);
+    /* The call site records explicit uncertainty: an external direct call. */
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 0) == 1);
+    const cg_sum_unresolved_call_t *unresolved = cg_sum_unresolved_call_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, unresolved != NULL && unresolved->callee_name != NULL &&
+                               strcmp(unresolved->callee_name, "not_in_module") == 0 &&
+                               !unresolved->indirect);
     env_free(&env);
     return 0;
 }
@@ -727,9 +737,31 @@ static int test_call_release_linkage(cg_test_runner_t *runner) {
     return 0;
 }
 
-/* --- A recursive function keeps its body-local facts --- */
+/* True when the parameter's evidence contains an entry of `kind` at `line`
+ * (and with `callee`, unless CG_SUM_NO_FUNCTION means "don't care"). The
+ * evidence order across blocks follows the solver's worklist, so the checks
+ * stay position-agnostic. */
+static bool has_param_evidence(const cg_sum_solution_t *summaries, size_t function, size_t param,
+                               cg_sum_evidence_kind_t kind, size_t callee, unsigned int line) {
+    size_t count = cg_sum_param_evidence_count(summaries, function, param);
+    for (size_t pos = 0; pos < count; pos++) {
+        const cg_sum_evidence_t *evidence =
+            cg_sum_param_evidence_at(summaries, function, param, pos);
+        if (evidence == NULL || evidence->kind != kind || evidence->site.begin.line != line) {
+            continue;
+        }
+        if (callee != CG_SUM_NO_FUNCTION && evidence->callee != callee) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
 
-static int test_recursive_body_local(cg_test_runner_t *runner) {
+/* --- A recursive function reaches the summary fixed point: the recursive
+ * call site forwards once the body-local free is known --- */
+
+static int test_recursive_summary_iteration(cg_test_runner_t *runner) {
     sum_env_t env;
     if (!env_init(&env)) {
         return 1;
@@ -756,6 +788,242 @@ static int test_recursive_body_local(cg_test_runner_t *runner) {
     }
     /* The body-local free releases the parameter even in a call cycle. */
     CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    /* The iteration added the forwarding fact through the self call: the
+     * first analysis saw an empty self-summary, the re-analysis (the stored
+     * summary now releases parameter 0) records it. */
+    CG_TEST_ASSERT(runner, cg_sum_param_evidence_count(env.summaries, 0, 0) == 2);
+    CG_TEST_ASSERT(runner, has_param_evidence(env.summaries, 0, 0, CG_SUM_EVIDENCE_RELEASED,
+                                              CG_SUM_NO_FUNCTION, 4));
+    CG_TEST_ASSERT(runner,
+                   has_param_evidence(env.summaries, 0, 0, CG_SUM_EVIDENCE_FORWARDED, 0, 5));
+    env_free(&env);
+    return 0;
+}
+
+/* --- Out-parameter escape: an allocation stored through an out-parameter
+ * leaves the function (the parameter is written, the resource escapes) --- */
+
+static int test_out_param_escape(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void create(void **out) { *out = malloc(10); } */
+    cg_ir_function_t *func = add_function(&env, "create", true);
+    cg_ir_variable_t *param_out = add_param(&env, func, "out", env.ptr_type, 3);
+    cg_ir_expr_t *deref =
+        cg_ir_expr_deref(env.module, var_ref(&env, param_out, 4), span_on_line(4));
+    cg_ir_expr_t *alloc = alloc_call(&env, 4);
+    cg_ir_stmt_t *store = deref != NULL && alloc != NULL
+                              ? cg_ir_stmt_assign(env.module, deref, alloc, span_on_line(4))
+                              : NULL;
+    CG_TEST_ASSERT(runner, func != NULL && param_out != NULL && deref != NULL && alloc != NULL &&
+                               store != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {store};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The parameter is written through (and read: the store dereferences it),
+     * not released. */
+    CG_TEST_ASSERT(runner, cg_sum_param_writes(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, cg_sum_param_reads(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, has_param_evidence(env.summaries, 0, 0, CG_SUM_EVIDENCE_WRITTEN,
+                                              CG_SUM_NO_FUNCTION, 4));
+    /* The stored allocation escapes through out-parameter 0. */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, escape != NULL && escape->mechanism == CG_ESCAPE_MECHANISM_OUT_PARAM &&
+                               escape->resource == 0 && escape->target == 0 &&
+                               escape->site.begin.line == 4);
+    /* The escape unlinks the factory's own exit leak. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1 &&
+                               plain->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(plain);
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Out-parameter relay: storing one parameter's value through another
+ * writes but escapes nothing --- */
+
+static int test_out_param_relay(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void relay(void **out, void *value) { *out = value; } */
+    cg_ir_function_t *func = add_function(&env, "relay", true);
+    cg_ir_variable_t *param_out = add_param(&env, func, "out", env.ptr_type, 3);
+    cg_ir_variable_t *param_value = add_param(&env, func, "value", env.ptr_type, 3);
+    cg_ir_expr_t *deref =
+        cg_ir_expr_deref(env.module, var_ref(&env, param_out, 4), span_on_line(4));
+    cg_ir_stmt_t *store =
+        deref != NULL
+            ? cg_ir_stmt_assign(env.module, deref, var_ref(&env, param_value, 4), span_on_line(4))
+            : NULL;
+    CG_TEST_ASSERT(runner, func != NULL && param_out != NULL && param_value != NULL &&
+                               deref != NULL && store != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {store};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_writes(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, !cg_sum_param_writes(env.summaries, 0, 1));
+    CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, !cg_sum_param_releases(env.summaries, 0, 1));
+    /* The stored value is the caller's own: nothing escapes. */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 0);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Resolved indirect call: a function pointer bound within the body
+ * resolves to its target and forwards through it --- */
+
+static int test_indirect_resolved(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void destroy(void *p) { free(p); } */
+    cg_ir_function_t *destroy = add_function(&env, "destroy", true);
+    cg_ir_variable_t *destroy_p = add_param(&env, destroy, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_p = free_stmt(&env, var_ref(&env, destroy_p, 4), 4);
+    cg_ir_stmt_t *destroy_body[1] = {free_p};
+    CG_TEST_ASSERT(runner, destroy != NULL && destroy_p != NULL && free_p != NULL);
+    if (!finish_function(&env, destroy, destroy_body, 1, 3)) {
+        env_free(&env);
+        return 1;
+    }
+    /* void driver(void *p) { void (*fp)(void *) = destroy; fp(p); } */
+    cg_ir_function_t *driver = add_function(&env, "driver", true);
+    cg_ir_variable_t *driver_p = add_param(&env, driver, "p", env.ptr_type, 6);
+    cg_ir_variable_t *fp_var = cg_ir_variable_new(env.module, "fp", env.ptr_type, span_on_line(7));
+    cg_ir_expr_t *fp_init = cg_ir_expr_func_ref(env.module, "destroy", NULL, span_on_line(7));
+    bool fp_ok = fp_var != NULL && fp_init != NULL &&
+                 cg_ir_variable_set_initializer(fp_var, fp_init) &&
+                 cg_ir_function_add_local(driver, fp_var);
+    cg_ir_stmt_t *fp_decl = fp_ok ? cg_ir_stmt_decl(env.module, fp_var, span_on_line(7)) : NULL;
+    cg_ir_expr_t *fp_args[1] = {var_ref(&env, driver_p, 8)};
+    cg_ir_expr_t *fp_call =
+        fp_ok ? cg_ir_expr_call(env.module, var_ref(&env, fp_var, 8), fp_args, 1, span_on_line(8))
+              : NULL;
+    cg_ir_stmt_t *fp_call_stmt =
+        fp_call != NULL ? cg_ir_stmt_expr(env.module, fp_call, span_on_line(8)) : NULL;
+    CG_TEST_ASSERT(runner,
+                   driver != NULL && driver_p != NULL && fp_decl != NULL && fp_call_stmt != NULL);
+    cg_ir_stmt_t *driver_body[2] = {fp_decl, fp_call_stmt};
+    if (!finish_function(&env, driver, driver_body, 2, 6) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The parameter releases through the resolved target. */
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 1, 0));
+    CG_TEST_ASSERT(runner,
+                   has_param_evidence(env.summaries, 1, 0, CG_SUM_EVIDENCE_FORWARDED, 0, 8));
+    /* A fully module-resolved may-set carries no uncertainty. */
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 1) == 0);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Unresolved indirect call: an unbound function pointer records explicit
+ * uncertainty and escapes the function's own resources --- */
+
+static int test_indirect_unresolved(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void run(void) { void *p = malloc(10); void (*fp)(void *); fp(p); } */
+    cg_ir_function_t *func = add_function(&env, "run", true);
+    cg_ir_variable_t *local_p = add_local(&env, func, "p", env.ptr_type, 4);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, local_p, 4);
+    cg_ir_variable_t *fp_var = cg_ir_variable_new(env.module, "fp", env.ptr_type, span_on_line(5));
+    bool fp_ok = fp_var != NULL && cg_ir_function_add_local(func, fp_var);
+    cg_ir_stmt_t *fp_decl = fp_ok ? cg_ir_stmt_decl(env.module, fp_var, span_on_line(5)) : NULL;
+    cg_ir_expr_t *fp_args[1] = {var_ref(&env, local_p, 6)};
+    cg_ir_expr_t *fp_call =
+        fp_ok ? cg_ir_expr_call(env.module, var_ref(&env, fp_var, 6), fp_args, 1, span_on_line(6))
+              : NULL;
+    cg_ir_stmt_t *fp_call_stmt =
+        fp_call != NULL ? cg_ir_stmt_expr(env.module, fp_call, span_on_line(6)) : NULL;
+    CG_TEST_ASSERT(runner, func != NULL && local_p != NULL && alloc != NULL && fp_decl != NULL &&
+                               fp_call_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[3] = {alloc, fp_decl, fp_call_stmt};
+    if (!finish_function(&env, func, body_stmts, 3, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The call site records explicit uncertainty: indirect, no target. */
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 0) == 1);
+    const cg_sum_unresolved_call_t *unresolved = cg_sum_unresolved_call_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, unresolved != NULL && unresolved->callee_name == NULL &&
+                               unresolved->indirect && unresolved->site.begin.line == 6);
+    /* The function's own resource escapes to the unknown callee. */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, escape != NULL &&
+                               escape->mechanism == CG_ESCAPE_MECHANISM_EXTERNAL_CALL &&
+                               escape->resource == 0 && escape->target == CG_ESCAPE_NO_TARGET &&
+                               escape->callee_name == NULL);
+    /* The escape unlinks the function's own exit leak. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1 &&
+                               plain->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(plain);
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+/* --- External call escape: a resource passed to an unknown callee escapes
+ * (the callee may retain it) --- */
+
+static int test_external_escape(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void owner(void) { void *p = malloc(10); sink(p); } */
+    cg_ir_function_t *func = add_function(&env, "owner", true);
+    cg_ir_variable_t *local_p = add_local(&env, func, "p", env.ptr_type, 4);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, local_p, 4);
+    cg_ir_stmt_t *sink = call_stmt(&env, "sink", var_ref(&env, local_p, 5), 5);
+    CG_TEST_ASSERT(runner, func != NULL && local_p != NULL && alloc != NULL && sink != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc, sink};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 0) == 1);
+    const cg_sum_unresolved_call_t *unresolved = cg_sum_unresolved_call_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, unresolved != NULL && unresolved->callee_name != NULL &&
+                               strcmp(unresolved->callee_name, "sink") == 0 &&
+                               !unresolved->indirect);
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, escape != NULL &&
+                               escape->mechanism == CG_ESCAPE_MECHANISM_EXTERNAL_CALL &&
+                               escape->resource == 0 && escape->callee_name != NULL &&
+                               strcmp(escape->callee_name, "sink") == 0);
+    /* The escape unlinks the function's own exit leak. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1 &&
+                               plain->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(plain);
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
     env_free(&env);
     return 0;
 }
@@ -775,12 +1043,14 @@ static bool summaries_equal(const cg_sum_solution_t *left, const cg_sum_solution
             summary_left->returns_owned != summary_right->returns_owned ||
             summary_left->return_count != summary_right->return_count ||
             summary_left->release_count != summary_right->release_count ||
-            summary_left->escaped_count != summary_right->escaped_count) {
+            summary_left->escapes.count != summary_right->escapes.count ||
+            summary_left->unresolved_call_count != summary_right->unresolved_call_count) {
             return false;
         }
         for (size_t param = 0; param < summary_left->param_count; param++) {
             if (summary_left->param_reads[param] != summary_right->param_reads[param] ||
-                summary_left->param_releases[param] != summary_right->param_releases[param]) {
+                summary_left->param_releases[param] != summary_right->param_releases[param] ||
+                summary_left->param_writes[param] != summary_right->param_writes[param]) {
                 return false;
             }
             if (cg_sum_param_evidence_count(left, idx, param) !=
@@ -824,13 +1094,101 @@ static bool summaries_equal(const cg_sum_solution_t *left, const cg_sum_solution
                 return false;
             }
         }
-        for (size_t pos = 0; pos < summary_left->escaped_count; pos++) {
-            if (summary_left->escaped[pos] != summary_right->escaped[pos]) {
+        for (size_t pos = 0; pos < summary_left->escapes.count; pos++) {
+            const cg_escape_record_t *escape_left = cg_sum_escape_at(left, idx, pos);
+            const cg_escape_record_t *escape_right = cg_sum_escape_at(right, idx, pos);
+            if (escape_left == NULL || escape_right == NULL ||
+                escape_left->mechanism != escape_right->mechanism ||
+                escape_left->resource != escape_right->resource ||
+                escape_left->target != escape_right->target ||
+                escape_left->site.begin.line != escape_right->site.begin.line) {
+                return false;
+            }
+        }
+        for (size_t pos = 0; pos < summary_left->unresolved_call_count; pos++) {
+            const cg_sum_unresolved_call_t *unresolved_left =
+                cg_sum_unresolved_call_at(left, idx, pos);
+            const cg_sum_unresolved_call_t *unresolved_right =
+                cg_sum_unresolved_call_at(right, idx, pos);
+            if (unresolved_left == NULL || unresolved_right == NULL ||
+                unresolved_left->indirect != unresolved_right->indirect ||
+                unresolved_left->site.begin.line != unresolved_right->site.begin.line) {
                 return false;
             }
         }
     }
     return true;
+}
+
+/* --- Mutual recursion: the component summaries reach the least fixed point
+ * (both parameters release through the cycle) and repeat deterministically
+ * --- */
+
+static int test_mutual_recursion(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void step_a(void *p, int go) { if (go) step_b(p, 0); else free(p); } */
+    cg_ir_function_t *step_a = add_function(&env, "step_a", true);
+    cg_ir_variable_t *a_p = add_param(&env, step_a, "p", env.ptr_type, 3);
+    cg_ir_variable_t *a_go = add_param(&env, step_a, "go", env.int_type, 3);
+    cg_ir_expr_t *a_args[2] = {var_ref(&env, a_p, 4), int_const(&env, 0, 4)};
+    cg_ir_expr_t *a_call_expr = call_fn(&env, "step_b", a_args, 2, 4);
+    cg_ir_stmt_t *a_then =
+        a_call_expr != NULL ? cg_ir_stmt_expr(env.module, a_call_expr, span_on_line(4)) : NULL;
+    cg_ir_stmt_t *a_else = free_stmt(&env, var_ref(&env, a_p, 5), 5);
+    cg_ir_stmt_t *a_branch =
+        a_then != NULL && a_else != NULL
+            ? cg_ir_stmt_if(env.module, var_ref(&env, a_go, 4), a_then, a_else, span_on_line(4))
+            : NULL;
+    /* void step_b(void *p, int go) { if (go) step_a(p, 0); } */
+    cg_ir_function_t *step_b = add_function(&env, "step_b", true);
+    cg_ir_variable_t *b_p = add_param(&env, step_b, "p", env.ptr_type, 7);
+    cg_ir_variable_t *b_go = add_param(&env, step_b, "go", env.int_type, 7);
+    cg_ir_expr_t *b_args[2] = {var_ref(&env, b_p, 8), int_const(&env, 0, 8)};
+    cg_ir_expr_t *b_call_expr = call_fn(&env, "step_a", b_args, 2, 8);
+    cg_ir_stmt_t *b_then =
+        b_call_expr != NULL ? cg_ir_stmt_expr(env.module, b_call_expr, span_on_line(8)) : NULL;
+    cg_ir_stmt_t *b_branch = b_then != NULL ? cg_ir_stmt_if(env.module, var_ref(&env, b_go, 8),
+                                                            b_then, NULL, span_on_line(8))
+                                            : NULL;
+    CG_TEST_ASSERT(runner, step_a != NULL && a_p != NULL && a_go != NULL && a_then != NULL &&
+                               a_else != NULL && a_branch != NULL && step_b != NULL &&
+                               b_p != NULL && b_go != NULL && b_then != NULL && b_branch != NULL);
+    cg_ir_stmt_t *a_body[1] = {a_branch};
+    cg_ir_stmt_t *b_body[1] = {b_branch};
+    if (!finish_function(&env, step_a, a_body, 1, 3) ||
+        !finish_function(&env, step_b, b_body, 1, 7) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* Both members release the parameter through the cycle. */
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 1, 0));
+    /* step_a: the body-local free plus the forwarding through step_b. */
+    CG_TEST_ASSERT(runner, cg_sum_param_evidence_count(env.summaries, 0, 0) == 2);
+    CG_TEST_ASSERT(runner, has_param_evidence(env.summaries, 0, 0, CG_SUM_EVIDENCE_RELEASED,
+                                              CG_SUM_NO_FUNCTION, 5));
+    CG_TEST_ASSERT(runner,
+                   has_param_evidence(env.summaries, 0, 0, CG_SUM_EVIDENCE_FORWARDED, 1, 4));
+    /* step_b: only the forwarding through step_a. */
+    CG_TEST_ASSERT(runner, cg_sum_param_evidence_count(env.summaries, 1, 0) == 1);
+    CG_TEST_ASSERT(runner,
+                   has_param_evidence(env.summaries, 1, 0, CG_SUM_EVIDENCE_FORWARDED, 0, 8));
+    /* The iteration is deterministic across solves. */
+    cg_sum_solution_t *second =
+        cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, env.resources);
+    CG_TEST_ASSERT(runner, second != NULL);
+    if (second == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    bool equal = summaries_equal(env.summaries, second);
+    cg_sum_solution_free(second);
+    CG_TEST_ASSERT(runner, equal);
+    env_free(&env);
+    return 0;
 }
 
 static int test_determinism(cg_test_runner_t *runner) {
@@ -1029,7 +1387,20 @@ static int test_explain(cg_test_runner_t *runner) {
     cg_ir_stmt_t *create_ret = return_stmt(&env, create_alloc, 11);
     cg_ir_stmt_t *create_body[1] = {create_ret};
     CG_TEST_ASSERT(runner, create != NULL && create_alloc != NULL && create_ret != NULL);
-    if (!finish_function(&env, create, create_body, 1, 10) || !env_solve(&env)) {
+    if (!finish_function(&env, create, create_body, 1, 10)) {
+        env_free(&env);
+        return 1;
+    }
+    /* void ext_user(void) { void *p = malloc(4); record(p); } — an external
+     * call escapes the resource and records the uncertainty. */
+    cg_ir_function_t *ext_user = add_function(&env, "ext_user", true);
+    cg_ir_variable_t *ext_p = add_local(&env, ext_user, "p", env.ptr_type, 13);
+    cg_ir_stmt_t *ext_alloc = alloc_assign(&env, ext_p, 13);
+    cg_ir_stmt_t *ext_call = call_stmt(&env, "record", var_ref(&env, ext_p, 14), 14);
+    CG_TEST_ASSERT(runner,
+                   ext_user != NULL && ext_p != NULL && ext_alloc != NULL && ext_call != NULL);
+    cg_ir_stmt_t *ext_body[2] = {ext_alloc, ext_call};
+    if (!finish_function(&env, ext_user, ext_body, 2, 12) || !env_solve(&env)) {
         env_free(&env);
         return 1;
     }
@@ -1059,6 +1430,18 @@ static int test_explain(cg_test_runner_t *runner) {
     }
     CG_TEST_ASSERT_STR_CONTAINS(runner, create_text, "returns a newly allocated resource");
     free(create_text);
+    char *ext_text = cg_sum_explain(env.summaries, 3);
+    CG_TEST_ASSERT(runner, ext_text != NULL);
+    if (ext_text == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    /* ext_user's allocation is resource 1: the return-position allocation in
+     * `create` produces no resource. */
+    CG_TEST_ASSERT_STR_CONTAINS(runner, ext_text, "resource 1 escapes to record at");
+    CG_TEST_ASSERT_STR_CONTAINS(runner, ext_text, "unresolved call at");
+    CG_TEST_ASSERT_STR_CONTAINS(runner, ext_text, "(external function 'record')");
+    free(ext_text);
     CG_TEST_ASSERT(runner, cg_sum_explain(env.summaries, 9) == NULL);
     env_free(&env);
     return 0;
@@ -1082,7 +1465,13 @@ int main(void) {
     CG_TEST_RUN(&runner, test_chain_return);
     CG_TEST_RUN(&runner, test_external_call_no_consume);
     CG_TEST_RUN(&runner, test_call_release_linkage);
-    CG_TEST_RUN(&runner, test_recursive_body_local);
+    CG_TEST_RUN(&runner, test_recursive_summary_iteration);
+    CG_TEST_RUN(&runner, test_out_param_escape);
+    CG_TEST_RUN(&runner, test_out_param_relay);
+    CG_TEST_RUN(&runner, test_indirect_resolved);
+    CG_TEST_RUN(&runner, test_indirect_unresolved);
+    CG_TEST_RUN(&runner, test_external_escape);
+    CG_TEST_RUN(&runner, test_mutual_recursion);
     CG_TEST_RUN(&runner, test_determinism);
     CG_TEST_RUN(&runner, test_scan_suppression);
     CG_TEST_RUN(&runner, test_scan_escape_suppression);

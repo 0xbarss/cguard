@@ -2,6 +2,7 @@
 #define CGUARD_SUMMARIES_H
 
 #include "cguard/cfg.h"
+#include "cguard/escape.h"
 #include "cguard/ir.h"
 #include "cguard/ownership.h"
 
@@ -16,11 +17,12 @@
  * A summary of a function covers:
  *
  *  - Parameter behavior: for every parameter, whether the body may release
- *    the incoming value (the caller's resource is consumed by the call) and
- *    whether the body may read it (a borrowed parameter). Evidence names the
+ *    the incoming value (the caller's resource is consumed by the call), may
+ *    read it (a borrowed parameter), and may write through it (a store into
+ *    the object the parameter's incoming value points to). Evidence names the
  *    operation sites: a release operation acting on a value that may be the
- *    incoming one, or a call site forwarding the value to a consuming
- *    function.
+ *    incoming one, a call site forwarding the value to a consuming function,
+ *    a dereference of the value, or a store through it.
  *  - Return ownership: whether the function may return a newly allocated
  *    resource whose ownership transfers to the caller, with the allocation
  *    sites that flow to a return statement (directly, or propagated from a
@@ -30,6 +32,15 @@
  *    argument may reference and the call's program location. A resource
  *    linked this way is released by the call even though the function itself
  *    contains no release of it.
+ *  - Escapes: the resources that leave the function without an
+ *    intraprocedural release — via the return, via a store through an
+ *    out-parameter, or via a call to an external/unresolved callee (see
+ *    cguard/escape.h).
+ *  - Unresolved calls: the call sites whose callee the analysis could not
+ *    resolve to a module function (external names, indirect calls whose
+ *    target set is empty or incomplete, unclassifiable callee
+ *    expressions). They record explicit uncertainty: no consumption is
+ *    modeled for them, and their pointer arguments may escape.
  *
  * Inference mechanics (the may-hold analysis): each function body is walked
  * over its CFG with a per-variable set of abstract value sources — the
@@ -38,34 +49,51 @@
  * kills the target's set (the assigned value replaces it); a parameter's
  * incoming value is seeded at the function entry. A release or read operation
  * whose operand variable may hold a parameter's incoming value records the
- * parameter as released/read; an allocation whose object flows to a return
- * statement records the return as owned. The analysis is a monotone
- * forward dataflow (finite lattice, OR-merge), so the fixed point is unique
- * and runs are deterministic.
+ * parameter as released/read; a store through such a variable records it as
+ * written and escapes the function's own resources stored into it; an
+ * allocation whose object flows to a return statement records the return as
+ * owned. The analysis is a monotone forward dataflow (finite lattice,
+ * OR-merge), so the fixed point is unique and runs are deterministic.
  *
- * Call-graph order: functions are processed callee-first (a topological
- * order over the direct call edges), so consumption forwarding (a function
- * forwarding a parameter to a consuming callee) and transitive owned returns
- * (a function returning another function's owned result) propagate through
- * chains of calls. Functions that participate in call cycles keep their
- * body-local summaries: propagation inside a cycle needs the fixed-point
- * summary iteration, and their summaries are conservative (they can understate
- * consumption and owned returns, never invent them).
+ * Call-graph order: strongly connected components of the direct call edges
+ * (calls resolved through a function pointer count as direct edges) are
+ * processed callee-first — an SCC is analyzed only after every SCC it calls —
+ * so consumption forwarding (a function forwarding a parameter to a consuming
+ * callee) and transitive owned returns (a function returning another
+ * function's owned result) propagate through chains of calls. Within an SCC,
+ * the member summaries are iterated to the least fixed point: a deterministic
+ * FIFO worklist re-analyzes members whose stored summary changed, re-enqueueing
+ * their in-SCC callers (invalidation). The summary map is monotone in the
+ * callee summaries it reads, so the iteration converges; summaries can
+ * understate consumption and owned returns, never invent them.
+ *
+ * Indirect calls resolve through a per-function function-pointer may-set: the
+ * function references assigned (or declared with) to a function-pointer
+ * variable within the body, flow-insensitively. A may-set whose members all
+ * resolve to module functions applies their consuming-callee facts (a
+ * may-union over the targets); an empty may-set, a may-set with an external
+ * member, or an unclassifiable callee expression records an unresolved call
+ * site instead.
  *
  * Known limitations (documented boundaries of this layer):
  *
  *  - Values loaded through dereferences do not propagate may-hold sources
  *    (`q = *p` gives q no sources): modeling what was stored into the
- *    pointed-to object needs store/load tracking, which belongs to escape
- *    analysis. A release of such a loaded value records nothing (the
- *    conservative direction for consumption is understatement, which surfaces
- *    as a caller-side leak finding rather than a silent suppression).
+ *    pointed-to object needs store/load tracking across functions. A release
+ *    of such a loaded value records nothing (the conservative direction for
+ *    consumption is understatement, which surfaces as a caller-side leak
+ *    finding rather than a silent suppression).
  *  - Stores through pointers (`*p = q`) do not move may-hold sources: the
  *    incoming value stored into an object is an out-parameter effect, not a
- *    consumption of p.
+ *    consumption of p. The store itself is recorded (parameter written, own
+ *    resources escaping through the out-parameter).
+ *  - The function-pointer may-set is per body: a pointer assigned or passed
+ *    by another function (or stored into a global) does not contribute, so
+ *    calls through such pointers stay unresolved.
  *  - Calls to functions without a body (external names) carry no summary:
  *    their parameters are not consumption-modeled here. Library models cover
- *    them.
+ *    them; unresolved calls record the uncertainty and escape their pointer
+ *    arguments.
  *  - Assignments from expressions the analysis does not classify (arbitrary
  *    calls, dereference loads, binary operations) give the target no sources;
  *    an unclassifiable value simply holds no tracked source.
@@ -103,6 +131,9 @@ typedef enum cg_sum_evidence_kind {
     CG_SUM_EVIDENCE_FORWARDED,
     /* The body reads the incoming value (dereference/field/index). */
     CG_SUM_EVIDENCE_READ,
+    /* The body writes through the incoming value (a store into the object it
+     * points to). */
+    CG_SUM_EVIDENCE_WRITTEN,
 } cg_sum_evidence_kind_t;
 
 typedef struct cg_sum_evidence {
@@ -165,16 +196,40 @@ typedef struct cg_sum_release {
     cg_ir_span_t site;
 } cg_sum_release_t;
 
+/* --- Unresolved calls --- */
+
+/*
+ * A call site whose callee the analysis could not resolve to a module
+ * function: an external name, an indirect call whose function-pointer may-set
+ * is empty or carries an external member, or an unclassifiable callee
+ * expression. The record is the explicit uncertainty of the call: no
+ * consumption is modeled for it.
+ */
+typedef struct cg_sum_unresolved_call {
+    /* Borrowed name of the callee for an external direct call or an indirect
+     * call with a resolvable external target; NULL when the target is wholly
+     * unknown. */
+    const char *callee_name;
+    /* True when the call goes through a function pointer (resolved wholly,
+     * partially, or not at all); false for a direct call to an external
+     * name. */
+    bool indirect;
+    /* Source-location span of the call site. */
+    cg_ir_span_t site;
+    /* Borrowed anchor expression: the call site. */
+    const cg_ir_expr_t *anchor;
+} cg_sum_unresolved_call_t;
+
 /* --- Function summaries --- */
 
 /*
  * The summary of one module function. Parameter facts are indexed by the
  * function's parameter order; evidence is grouped per parameter (parameter `i`
  * owns evidence [evidence_offsets[i], evidence_offsets[i + 1]), in
- * deterministic recording order. `escaped` lists the resources whose objects
- * flow to a return statement (the function's own allocations that leave with
- * the caller). Functions without a body (declarations) and functions without
- * a CFG get empty summaries.
+ * deterministic recording order). `escapes` lists the records of the
+ * resources leaving the function (see cguard/escape.h); `unresolved_calls`
+ * lists the call sites whose callee stays unknown. Functions without a body
+ * (declarations) and functions without a CFG get empty summaries.
  */
 typedef struct cg_sum_function_summary {
     /* Module function index. */
@@ -185,6 +240,9 @@ typedef struct cg_sum_function_summary {
     /* [param_count] The body may release the parameter's incoming value
      * (directly or by forwarding to a consuming call). */
     bool *param_releases;
+    /* [param_count] The body may write through the parameter's incoming value
+     * (a store into the object it points to). */
+    bool *param_writes;
     /* Evidence grouped per parameter (layout above); NULL when empty. */
     cg_sum_evidence_t *evidence;
     size_t *evidence_offsets;
@@ -196,9 +254,12 @@ typedef struct cg_sum_function_summary {
     /* Call-site consumption linkages of this function. */
     cg_sum_release_t *releases;
     size_t release_count;
-    /* Resources escaping via the return (deduplicated, resource order). */
-    size_t *escaped;
-    size_t escaped_count;
+    /* Resources escaping the function (return, out-parameter store, external
+     * call), in deterministic recording order. */
+    cg_escape_list_t escapes;
+    /* Unresolved call sites in deterministic recording order. */
+    cg_sum_unresolved_call_t *unresolved_calls;
+    size_t unresolved_call_count;
 } cg_sum_function_summary_t;
 
 typedef struct cg_sum_solution {
@@ -221,8 +282,10 @@ typedef struct cg_sum_solution {
 
 /*
  * Builds the function summaries for `module`: a may-hold analysis per function
- * over its CFG, processed callee-first in a topological order over the direct
- * call edges (functions in call cycles keep body-local summaries).
+ * over its CFG, with the strongly connected components of the direct call
+ * edges processed callee-first and the member summaries of each component
+ * iterated to the least fixed point (a changed summary re-analyzes its
+ * in-component callers).
  *
  * Returns NULL when arguments are invalid (`module` or `resources` NULL,
  * `cfg_count` mismatching the module function count, a CFG not belonging to
@@ -247,6 +310,11 @@ bool cg_sum_param_releases(const cg_sum_solution_t *solution, size_t function, s
  * value of parameter `param` (a borrowed parameter when it does not release
  * it). False for invalid input. */
 bool cg_sum_param_reads(const cg_sum_solution_t *solution, size_t function, size_t param);
+
+/* True when the body of the function at `function` may write through the
+ * incoming value of parameter `param` (a store into the object it points to).
+ * False for invalid input. */
+bool cg_sum_param_writes(const cg_sum_solution_t *solution, size_t function, size_t param);
 
 /* True when the function at `function` may return an owned resource. */
 bool cg_sum_returns_owned(const cg_sum_solution_t *solution, size_t function);
@@ -276,14 +344,33 @@ size_t cg_sum_release_count(const cg_sum_solution_t *solution, size_t function);
 const cg_sum_release_t *cg_sum_release_at(const cg_sum_solution_t *solution, size_t function,
                                           size_t position);
 
-/* True when the resource at `resource` escapes via the return of the function
- * at `function` (its object flows to a return statement). */
+/* True when the resource at `resource` escapes the function at `function`
+ * under any mechanism (the return, an out-parameter store, an external or
+ * unresolved call). */
 bool cg_sum_escapes(const cg_sum_solution_t *solution, size_t function, size_t resource);
+
+/* Number of escape records of the function at `function` (recording order). */
+size_t cg_sum_escape_count(const cg_sum_solution_t *solution, size_t function);
+
+/* Returns the escape record at `position` (recording order), or NULL for
+ * invalid input or an out-of-range position. */
+const cg_escape_record_t *cg_sum_escape_at(const cg_sum_solution_t *solution, size_t function,
+                                           size_t position);
+
+/* Number of unresolved call sites of the function at `function` (recording
+ * order). */
+size_t cg_sum_unresolved_call_count(const cg_sum_solution_t *solution, size_t function);
+
+/* Returns the unresolved call record at `position` (recording order), or NULL
+ * for invalid input or an out-of-range position. */
+const cg_sum_unresolved_call_t *cg_sum_unresolved_call_at(const cg_sum_solution_t *solution,
+                                                          size_t function, size_t position);
 
 /*
  * A human-readable explanation of the summary of the function at `function`:
  * the parameter behavior with evidence sites, the return ownership with its
- * evidence, and the call-site consumption linkages.
+ * evidence, the call-site consumption linkages, the escapes with their
+ * mechanisms, and the unresolved call sites.
  *
  * Returns the owned explanation string (free with free()), or NULL for
  * invalid input or memory allocation failure.

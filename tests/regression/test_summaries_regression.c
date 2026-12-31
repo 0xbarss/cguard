@@ -29,7 +29,7 @@
  * forwarding/factory-chain patterns with zero findings.
  */
 
-#define REGRESSION_CFG_CAPACITY 16
+#define REGRESSION_CFG_CAPACITY 32
 
 typedef struct regression_run {
     cg_frontend_unit_t unit;

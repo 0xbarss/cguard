@@ -90,6 +90,7 @@ endif()
 add_library(cguard_core STATIC
     src/analysis/alias/alias.c
     src/analysis/dataflow/dataflow.c
+    src/analysis/escape/escape.c
     src/analysis/interprocedural/summaries.c
     src/analysis/memory_safety/detectors.c
     src/analysis/ownership/inference.c

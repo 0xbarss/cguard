@@ -869,11 +869,12 @@ static bool ms_check_cross_block(ms_detector_t *det, size_t function,
 
 /*
  * True when the function summaries record that `resource` leaves the function
- * without an intraprocedural release: it escapes via the return (the caller
- * receives ownership), or a call site consumes it (the call's block reaches
- * the unified exit, so every path leaving the function passed the call).
- * May-facts suppress may-findings: the suppression direction is the
- * conservative one for leak reporting.
+ * without an intraprocedural release: it escapes under one of the recorded
+ * mechanisms (the return, a store through an out-parameter, a call to an
+ * external or unresolved callee), or a call site consumes it (the call's
+ * block reaches the unified exit, so every path leaving the function passed
+ * the call). May-facts suppress may-findings: the suppression direction is
+ * the conservative one for leak reporting.
  */
 static bool ms_interproc_release(ms_detector_t *det, size_t function,
                                  const ms_function_scan_t *scan, size_t resource) {

@@ -1042,6 +1042,10 @@ static cg_ast_variable_t *cg_extract_variable(CXCursor cursor, cg_extract_ctx_t 
      * VarDecl children mix type references, array bounds, and the initializer.
      * TypeRef children are skipped; for array-typed variables the first
      * remaining child is the array bound unless it is an initializer list.
+     * Function-pointer-typed variables also report the prototype's parameter
+     * declarations among the children (an anonymous ParmDecl for `void (*fp)
+     * (void *)`); the initializer is an expression, never a declaration, so
+     * declaration-kind children are skipped as well.
      */
     cg_child_list_t children = {0};
     if (!cg_collect_children(cursor, &children)) {
@@ -1053,7 +1057,10 @@ static cg_ast_variable_t *cg_extract_variable(CXCursor cursor, cg_extract_ctx_t 
     size_t second_idx = SIZE_MAX;
     size_t remaining_count = 0;
     for (size_t idx = 0; idx < children.count; idx++) {
-        if (children.items[idx].kind == CXCursor_TypeRef) {
+        enum CXCursorKind child_kind = children.items[idx].kind;
+        if (child_kind == CXCursor_TypeRef || child_kind == CXCursor_ParmDecl ||
+            child_kind == CXCursor_FieldDecl || child_kind == CXCursor_VarDecl ||
+            child_kind == CXCursor_EnumConstantDecl) {
             continue;
         }
         remaining_count++;
