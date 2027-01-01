@@ -10,12 +10,22 @@ typedef enum cg_cli_action {
     CGUARD_CLI_ACTION_HELP,
     CGUARD_CLI_ACTION_VERSION,
     CGUARD_CLI_ACTION_SCAN,
+    CGUARD_CLI_ACTION_EXPLAIN,
 } cg_cli_action_t;
+
+/* The findings output format of `scan` (the schemas are stable and versioned:
+ * see the diagnostic layer's rendering contract). */
+typedef enum cg_cli_format {
+    CGUARD_CLI_FORMAT_TEXT = 0,
+    CGUARD_CLI_FORMAT_JSON,
+} cg_cli_format_t;
 
 typedef struct cg_cli_options {
     cg_cli_action_t action;
     const char *target_path;
     const char *compile_commands_path;
+    cg_cli_format_t format;
+    const char *explain_id;
     const char *error_message;
 } cg_cli_options_t;
 

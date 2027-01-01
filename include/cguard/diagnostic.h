@@ -166,13 +166,93 @@ const char *cg_diag_id(cg_diag_finding_kind_t kind);
 
 /*
  * The human-readable explanation of the finding at `index`: identifier,
- * severity, confidence, category, the resource identity and its fact-based
- * ownership explanation at the finding's program point, the related
- * source locations, and a suggested correction.
+ * severity, confidence (with a gloss of what the confidence tier means),
+ * category, the resource identity and its fact-based ownership explanation
+ * at the finding's program point, the related source locations, the model
+ * assumptions the finding rests on, and a suggested correction.
  *
  * Returns the owned explanation string (free with free()), or NULL for
  * invalid input or memory allocation failure.
  */
 char *cg_diag_explain(const cg_diag_report_t *report, size_t index);
+
+/* --- Machine-readable rendering (stable schemas) --- */
+
+/*
+ * One finding as a self-contained record: the fields both a fresh report and
+ * a cached lean finding supply. `file` is the owning unit's path; `function`
+ * and `expression` are nullable (NULL renders as a JSON null / is omitted
+ * from the text qualifiers). The renderers below are the stable output
+ * contract: their schemas are versioned and pinned by tests.
+ */
+typedef struct cg_diag_record {
+    const char *file;
+    cg_diag_finding_kind_t kind;
+    cg_diag_finding_severity_t severity;
+    cg_diag_confidence_t confidence;
+    cg_diag_category_t category;
+    const char *function;
+    unsigned int line;
+    const char *expression;
+} cg_diag_record_t;
+
+/* The JSON schema version of cg_diag_render_json's document (consumers pin
+ * it; a schema change bumps it). */
+#define CG_DIAG_JSON_SCHEMA_VERSION 1
+
+/*
+ * Renders the JSON findings document: a versioned object carrying the tool
+ * identity, per-severity totals, and the findings in input order with their
+ * stable machine tokens (severity "error"/"warning"/"note", confidence
+ * "proven"/"high"/"potential"/"unknown", category tokens, the finding
+ * identifier, and the record's locations). Strings are JSON-escaped; an
+ * out-of-range classification tag renders as "unknown" and an invalid kind
+ * as "CGRD-UNKNOWN" (defensive: a corrupted record must not break the
+ * document).
+ *
+ * Returns the owned JSON string (free with free()), or NULL for invalid
+ * input (NULL records with a non-zero count; `err_buf` is NULL or too small
+ * for the message) or memory allocation failure.
+ */
+char *cg_diag_render_json(const cg_diag_record_t *records, size_t count, char *err_buf,
+                          size_t err_buf_size);
+
+/*
+ * Renders the text summary: one deterministic line per finding
+ * ("<file>:<line>: <severity>: <identifier>: <message>" with the function
+ * qualifier when the record carries one) followed by a totals line. An empty
+ * corpus renders the totals line alone.
+ *
+ * Returns the owned string (free with free()), or NULL for invalid input or
+ * memory allocation failure (message in `err_buf` as above).
+ */
+char *cg_diag_render_text(const cg_diag_record_t *records, size_t count, char *err_buf,
+                          size_t err_buf_size);
+
+/* --- Finding-identifier knowledge base --- */
+
+/*
+ * The static knowledge about one finding identifier (the explanation
+ * surface for identifier questions): what the finding means and the
+ * suggested correction. Documentation, not a finding template: it describes
+ * the kind, never an individual finding. The pointers borrow static storage
+ * and stay valid for the program's lifetime.
+ */
+typedef struct cg_diag_id_info {
+    const char *id;
+    const char *description;
+    const char *correction;
+} cg_diag_id_info_t;
+
+/* The number of knowledge-base entries (one per finding kind). */
+size_t cg_diag_id_info_count(void);
+
+/* Fills `out` with the knowledge-base entry for `identifier` (exact match);
+ * returns true when the identifier is known. */
+bool cg_diag_id_info_lookup(const char *identifier, cg_diag_id_info_t *out);
+
+/* Fills `out` with the entry at `index` for enumeration; returns false
+ * past the end. */
+bool cg_diag_id_info_at(size_t index, cg_diag_id_info_t *out);
 
 #endif /* CGUARD_DIAGNOSTIC_H */

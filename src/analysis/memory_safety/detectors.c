@@ -773,10 +773,43 @@ static bool ms_cross_double_free(ms_detector_t *det, size_t function,
     return true;
 }
 
-/* Release-of-replaced across blocks: the replacement reaches the release. */
+/* The pointer variable a modeled release acts on: the first argument of the
+ * release call, unwrapped from casts down to a variable reference (the
+ * implicit typed-pointer-to-void* conversion of a free argument is not a
+ * transparent cast, and a cast does not change the referenced object — the
+ * points-to resolution traces through casts the same way). An unresolvable
+ * release expression carries no discriminable identity (the same stance the
+ * cross-block checks take for unresolvable pointer expressions). */
+static const cg_ir_variable_t *ms_released_variable(const cg_own_transition_t *release) {
+    const cg_ir_expr_t *operation = release->operation;
+    if (operation == NULL || operation->kind != CG_IR_EXPR_CALL ||
+        operation->as.call.args == NULL || operation->as.call.arg_count == 0) {
+        return NULL;
+    }
+    const cg_ir_expr_t *expr = operation->as.call.args[0];
+    while (expr != NULL && expr->kind == CG_IR_EXPR_CAST) {
+        expr = expr->as.cast.operand;
+    }
+    if (expr == NULL || expr->kind != CG_IR_EXPR_VAR_REF) {
+        return NULL;
+    }
+    return expr->as.var;
+}
+
+/* Release-of-replaced across blocks: the replacement reaches the release,
+ * and the released pointer may reference the replaced allocation without
+ * already referencing the replacement's result. A release whose pointer
+ * adopted the successor frees the live allocation and does not fire (the
+ * conditional-replacement idiom: on the paths without the replacement the
+ * pointer still holds the original, and on the replacement path it holds
+ * the successor — both valid). An unresolvable release expression carries
+ * no discriminable identity and does not fire either, consistent with the
+ * cross-block stale-use check. */
 static bool ms_cross_replaced_release(ms_detector_t *det, size_t function,
                                       const ms_function_scan_t *scan, size_t resource_index,
+                                      const cg_resource_t *res,
                                       const cg_own_transition_t *transition, const bool *reach) {
+    size_t result = ms_replacement_result(det, transition, res->object_node);
     const cg_cfg_t *cfg = scan->cfg;
     size_t transitions = cg_own_transition_count(det->own, resource_index);
     for (size_t other = 0; other < transitions; other++) {
@@ -785,9 +818,20 @@ static bool ms_cross_replaced_release(ms_detector_t *det, size_t function,
             !ms_second_reaches(scan, cfg, reach, transition->block, second)) {
             continue;
         }
+        const cg_ir_variable_t *released = ms_released_variable(second);
+        if (released == NULL) {
+            continue;
+        }
+        const cg_pt_set_t *set = ms_points_to_at(det, released, second->block);
+        if (!ms_set_contains(set, res->object_node)) {
+            continue;
+        }
+        if (result != CG_PT_NO_INDEX && ms_set_contains(set, result)) {
+            continue;
+        }
         if (!ms_emit(det, CG_DIAG_INVALID_FREE, CG_DIAG_POTENTIAL,
                      CG_DIAG_CATEGORY_POTENTIAL_DEFECT, resource_index, function, second->block,
-                     second->site, true, transition->site, NULL)) {
+                     second->site, true, transition->site, released->name)) {
             return false;
         }
     }
@@ -852,9 +896,9 @@ static bool ms_check_cross_block(ms_detector_t *det, size_t function,
                 solved = ms_cross_uaf(det, function, scan, resource, res, transition, reach) &&
                          ms_cross_double_free(det, function, scan, resource, transition, reach);
             } else {
-                solved =
-                    ms_cross_replaced_release(det, function, scan, resource, transition, reach) &&
-                    ms_cross_stale_use(det, function, scan, resource, res, transition, reach);
+                solved = ms_cross_replaced_release(det, function, scan, resource, res, transition,
+                                                   reach) &&
+                         ms_cross_stale_use(det, function, scan, resource, res, transition, reach);
             }
             free(reach);
             if (!solved) {

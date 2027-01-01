@@ -156,6 +156,7 @@ if(BUILD_TESTING)
 
     add_executable(cguard_unit_cli_test tests/unit/test_cli.c)
     target_link_libraries(cguard_unit_cli_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_unit_cli_test PRIVATE _POSIX_C_SOURCE=200809L)
     add_test(NAME cguard_unit_cli_test COMMAND cguard_unit_cli_test)
 
     add_executable(cguard_unit_project_test tests/unit/test_project.c)
@@ -314,6 +315,26 @@ if(BUILD_TESTING)
     )
     add_test(NAME cguard_regression_incremental_test
         COMMAND cguard_regression_incremental_test)
+
+    add_executable(cguard_regression_compat_test tests/regression/test_compat_regression.c)
+    target_link_libraries(cguard_regression_compat_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_regression_compat_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/fixtures"
+    )
+    add_test(NAME cguard_regression_compat_test COMMAND cguard_regression_compat_test)
+
+    add_executable(cguard_regression_quality_test tests/regression/test_quality_regression.c)
+    target_link_libraries(cguard_regression_quality_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_regression_quality_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/fixtures"
+    )
+    add_test(NAME cguard_regression_quality_test COMMAND cguard_regression_quality_test)
+
+    add_executable(cguard_unit_diagnostic_test tests/unit/test_diagnostic.c)
+    target_link_libraries(cguard_unit_diagnostic_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_diagnostic_test COMMAND cguard_unit_diagnostic_test)
 
     add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
     target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)
