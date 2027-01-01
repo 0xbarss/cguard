@@ -30,6 +30,7 @@ static const char *const finding_ids[] = {
     [CG_DIAG_INVALID_FREE] = "CGRD-INVALID-FREE",
     [CG_DIAG_USE_AFTER_INVALIDATION] = "CGRD-USE-AFTER-INVALIDATION",
     [CG_DIAG_CONFLICTING_BORROW] = "CGRD-CONFLICTING-BORROW",
+    [CG_DIAG_DANGLING_REFERENCE] = "CGRD-DANGLING-REFERENCE",
 };
 
 static const char *const severity_names[] = {
@@ -199,6 +200,11 @@ static void cg_diag_append_correction(cg_diag_buffer_t *buffer, cg_diag_finding_
                      "of the resource; end the earlier borrow (or drop the alias) before the "
                      "later access.";
         break;
+    case CG_DIAG_DANGLING_REFERENCE:
+        correction = "Return storage that outlives the function (a heap allocation with its "
+                     "lifetime transferred to the caller, or global storage); do not return the "
+                     "address of a local variable or parameter.";
+        break;
     }
     (void)cg_diag_buffer_append(buffer, "Suggested correction:\n    ");
     (void)cg_diag_buffer_append(buffer, correction != NULL ? correction : "Review the finding.");
@@ -260,6 +266,18 @@ static void cg_diag_append_intro(cg_diag_buffer_t *buffer, const cg_diag_finding
                               "violation, not necessarily a C memory-safety defect.\n\n",
             pointer != NULL ? pointer : "");
         break;
+    case CG_DIAG_DANGLING_REFERENCE:
+        (void)cg_diag_buffer_appendf(
+            buffer,
+            pointer != NULL
+                ? "The returned pointer references the storage of `%s`, whose lifetime ends when "
+                  "the function returns; using the pointer afterwards accesses storage that is no "
+                  "longer alive.\n\n"
+                : "The returned pointer references storage whose lifetime ends when the function "
+                  "returns; using the pointer afterwards accesses storage that is no longer "
+                  "alive.\n\n",
+            pointer != NULL ? pointer : "");
+        break;
     }
 }
 
@@ -288,6 +306,10 @@ static bool cg_diag_append_body(cg_diag_buffer_t *buffer, const cg_diag_report_t
         case CG_DIAG_CONFLICTING_BORROW:
             related_label = "First borrow";
             location_label = "Overlapping access";
+            break;
+        case CG_DIAG_DANGLING_REFERENCE:
+            related_label = "Storage";
+            location_label = "Return";
             break;
         case CG_DIAG_USE_AFTER_FREE:
         case CG_DIAG_MEMORY_LEAK:

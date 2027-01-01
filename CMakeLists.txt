@@ -93,6 +93,7 @@ add_library(cguard_core STATIC
     src/analysis/dataflow/dataflow.c
     src/analysis/escape/escape.c
     src/analysis/interprocedural/summaries.c
+    src/analysis/lifetime/lifetime.c
     src/analysis/memory_safety/detectors.c
     src/analysis/ownership/inference.c
     src/analysis/ownership/resources.c
@@ -238,6 +239,10 @@ if(BUILD_TESTING)
     target_link_libraries(cguard_unit_borrow_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_borrow_test COMMAND cguard_unit_borrow_test)
 
+    add_executable(cguard_unit_lifetime_test tests/unit/test_lifetime.c)
+    target_link_libraries(cguard_unit_lifetime_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_lifetime_test COMMAND cguard_unit_lifetime_test)
+
     add_executable(cguard_regression_summaries_test
         tests/regression/test_summaries_regression.c)
     target_link_libraries(cguard_regression_summaries_test PRIVATE cguard_core)
@@ -277,6 +282,16 @@ if(BUILD_TESTING)
     )
     add_test(NAME cguard_regression_borrow_test
         COMMAND cguard_regression_borrow_test)
+
+    add_executable(cguard_regression_lifetime_test
+        tests/regression/test_lifetime_regression.c)
+    target_link_libraries(cguard_regression_lifetime_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_regression_lifetime_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/fixtures"
+    )
+    add_test(NAME cguard_regression_lifetime_test
+        COMMAND cguard_regression_lifetime_test)
 
     add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
     target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)

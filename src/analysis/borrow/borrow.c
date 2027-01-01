@@ -4,6 +4,7 @@
 #include "cguard/cfg.h"
 #include "cguard/diagnostic.h"
 #include "cguard/ir.h"
+#include "cguard/lifetime.h"
 #include "cguard/ownership.h"
 
 #include <stdbool.h>
@@ -37,6 +38,16 @@
  * reachable blocks (a may-overlap — the Potential tier). Immutable-immutable
  * overlaps are permitted by the borrowing policy and recorded by nothing.
  *
+ * With a lifetime solution, the pairing refines to the non-lexical model: a
+ * borrow ends at the last use of its pointer variable, so a same-block pair
+ * is recorded only when the earlier borrow's variable is still usable at the
+ * later access, and a cross-block pair only when a CFG visit order permits
+ * the two borrows to be simultaneously live. The liveness facts are
+ * any-occurrence over-approximations (see cguard/lifetime.h), so a pair the
+ * refinement drops was already unreachable on every path where the two
+ * borrows could overlap. Without one, the pairing is lexical and
+ * conservative: a borrow is live until the end of the function.
+ *
  * The scan applies the selected policy to those facts: inference reports
  * nothing, checked reports the definite tier, strict also reports the
  * path-qualified tier. Findings are ownership-policy violations — the
@@ -53,6 +64,9 @@
 
 typedef struct br_solver {
     const cg_own_solution_t *own;
+    /* Borrowed lifetime solution backing the non-lexical pairing (NULL runs
+     * the lexical-conservative model). */
+    const cg_lifetime_solution_t *lifetimes;
     size_t resource_count;
     /* Object node -> resource index (CG_PT_NO_INDEX otherwise). */
     size_t *object_resource;
@@ -363,6 +377,19 @@ static bool *br_reachable_from(const cg_cfg_t *cfg, size_t source) {
 
 /* --- Overlap pairing --- */
 
+/* True when `variable` is still usable at the given position — it occurs at
+ * the statement or later of the block, or on some path from the block's
+ * successors (the non-lexical termination evidence). The lexical model (no
+ * lifetime solution) carries no termination evidence: always true. */
+static bool br_variable_live_at(const br_solver_t *solver, size_t function,
+                                const cg_ir_variable_t *variable, size_t block, size_t stmt) {
+    if (solver->lifetimes == NULL) {
+        return true;
+    }
+    return cg_lifetime_used_at_or_after(solver->lifetimes, function, variable, block, stmt) ||
+           cg_lifetime_used_after_block(solver->lifetimes, function, variable, block);
+}
+
 /* True when the pair conflicts under the exclusive-borrow rule: one
  * resource, different pointer variables, at least one write access. */
 static bool br_conflicting_pair(const cg_borrow_event_t *first, const cg_borrow_event_t *second) {
@@ -395,8 +422,10 @@ static bool br_add_conflict(br_solver_t *solver, cg_borrow_overlap_t overlap,
 }
 
 /* Same-block pairs: the function's events are collected in block order, so
- * each block's events form one contiguous slice in statement order; every
- * conflicting pair within a slice overlaps (the statement order is exact).
+ * each block's events form one contiguous slice in statement order; within
+ * a slice the statement order is exact, so a conflicting pair overlaps when
+ * the earlier borrow's variable is still usable at the later access (the
+ * non-lexical termination test — the lexical model keeps every pair).
  * `start`/`end` bound the function's event slice. */
 static bool br_pair_same_block(br_solver_t *solver, size_t start, size_t end) {
     size_t idx = start;
@@ -409,7 +438,13 @@ static bool br_pair_same_block(br_solver_t *solver, size_t start, size_t end) {
             for (size_t right = left + 1; right <= last; right++) {
                 const cg_borrow_event_t *first = &solver->events[left];
                 const cg_borrow_event_t *second = &solver->events[right];
+                /* The statement order is exact within a block: the pair
+                 * overlaps when the earlier borrow's variable is still
+                 * usable at the later access (the non-lexical termination
+                 * test; the lexical model always keeps the pair). */
                 if (br_conflicting_pair(first, second) &&
+                    br_variable_live_at(solver, first->function, first->variable, first->block,
+                                        second->stmt_index) &&
                     !br_add_conflict(solver, CG_BORROW_OVERLAP_PROVEN, first, second)) {
                     return false;
                 }
@@ -423,6 +458,11 @@ static bool br_pair_same_block(br_solver_t *solver, size_t start, size_t end) {
 /* The reachability closure of `block` from the per-function cache, or NULL
  * on allocation failure (`failed` records it). */
 static bool *br_reach_cached(bool **reach_cache, const cg_cfg_t *cfg, size_t block, bool *failed) {
+    if (block >= cfg->block_count) {
+        /* Defensive: events are recorded on reachable blocks only. */
+        *failed = true;
+        return NULL;
+    }
     if (reach_cache[block] == NULL) {
         reach_cache[block] = br_reachable_from(cfg, block);
         if (reach_cache[block] == NULL) {
@@ -433,25 +473,29 @@ static bool *br_reach_cached(bool **reach_cache, const cg_cfg_t *cfg, size_t blo
     return reach_cache[block];
 }
 
-/* True when some path visits both blocks: one reaches the other (the
- * closures are cached per block). Returns false with `failed` set on
- * allocation failure. */
-static bool br_blocks_reachable(bool **reach_cache, const cg_cfg_t *cfg, size_t left, size_t right,
-                                bool *failed) {
-    bool *forward = br_reach_cached(reach_cache, cfg, left, failed);
-    if (forward == NULL) {
-        return false;
+/* True when a cross-block pair may overlap: the lexical model keeps the
+ * pair when some path visits both blocks (either direction — a may-overlap);
+ * the non-lexical model keeps it only when a visit order permits the two
+ * borrows to be simultaneously live — forward reachability with the first
+ * borrow's variable usable at or after the second access, or backward
+ * reachability with the symmetric condition for the second borrow's
+ * variable. The reachability closures are cached per block. */
+static bool br_cross_pair_live(const br_solver_t *solver, const cg_borrow_event_t *first,
+                               const cg_borrow_event_t *second, bool forward_visit,
+                               bool backward_visit) {
+    if (solver->lifetimes == NULL) {
+        return forward_visit || backward_visit;
     }
-    if (forward[right]) {
+    if (forward_visit && br_variable_live_at(solver, first->function, first->variable,
+                                             second->block, second->stmt_index)) {
         return true;
     }
-    bool *backward = br_reach_cached(reach_cache, cfg, right, failed);
-    return backward != NULL && backward[left];
+    return backward_visit && br_variable_live_at(solver, second->function, second->variable,
+                                                 first->block, first->stmt_index);
 }
 
-/* Cross-block pairs: two events in different blocks overlap when some path
- * visits both (the borrows' lexical lifetimes cover the pair on that path —
- * a may-overlap). The reachability closures are cached per block. */
+/* Cross-block pairs: two events in different blocks are paired per
+ * br_cross_pair_live. */
 static bool br_pair_cross_block(br_solver_t *solver, const cg_cfg_t *cfg, size_t start,
                                 size_t end) {
     bool **reach_cache =
@@ -469,14 +513,20 @@ static bool br_pair_cross_block(br_solver_t *solver, const cg_cfg_t *cfg, size_t
                 continue;
             }
             bool failed = false;
-            bool overlaps =
-                br_blocks_reachable(reach_cache, cfg, first->block, second->block, &failed);
-            if (failed) {
+            bool *forward = br_reach_cached(reach_cache, cfg, first->block, &failed);
+            if (forward == NULL) {
                 solver->oom = true;
                 solved = false;
                 break;
             }
-            if (overlaps) {
+            bool *backward = br_reach_cached(reach_cache, cfg, second->block, &failed);
+            if (backward == NULL) {
+                solver->oom = true;
+                solved = false;
+                break;
+            }
+            if (br_cross_pair_live(solver, first, second, forward[second->block],
+                                   backward[first->block])) {
                 solved = br_add_conflict(solver, CG_BORROW_OVERLAP_POTENTIAL, first, second);
             }
         }
@@ -524,12 +574,21 @@ static bool br_scan_function(br_solver_t *solver, size_t function) {
 /* --- Public API: solve --- */
 
 cg_borrow_solution_t *cg_borrow_solve(const cg_own_solution_t *ownership) {
+    return cg_borrow_solve_with_lifetimes(ownership, NULL);
+}
+
+cg_borrow_solution_t *cg_borrow_solve_with_lifetimes(const cg_own_solution_t *ownership,
+                                                     const cg_lifetime_solution_t *lifetimes) {
     if (ownership == NULL || ownership->points_to == NULL) {
+        return NULL;
+    }
+    if (lifetimes != NULL && lifetimes->ownership != ownership) {
         return NULL;
     }
     br_solver_t solver;
     memset(&solver, 0, sizeof(solver));
     solver.own = ownership;
+    solver.lifetimes = lifetimes;
     solver.resource_count = ownership->resources != NULL ? ownership->resources->resource_count : 0;
 
     if (!br_build_object_map(&solver)) {

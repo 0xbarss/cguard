@@ -3,6 +3,7 @@
 #include "cguard/cfg.h"
 #include "cguard/diagnostic.h"
 #include "cguard/ir.h"
+#include "cguard/lifetime.h"
 #include "cguard/ownership.h"
 #include "test_harness.h"
 
@@ -793,6 +794,281 @@ static int test_determinism(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* Non-lexical termination within one block: the view read ends before the
+ * data write because `view` is never used again (the non-lexical lifetime
+ * pattern) — the lexical model still records the pair, the liveness-backed
+ * solve does not. */
+static int test_nll_same_block_terminates(cg_test_runner_t *runner) {
+    borrow_env_t env;
+    borrow_chain_t chain;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_function_t *func = add_function(&env, "nll_same_block");
+    CG_TEST_ASSERT(runner, func != NULL);
+    cg_ir_variable_t *data = add_local(&env, func, "data", env.ptr_type, 3);
+    cg_ir_variable_t *view = add_local(&env, func, "view", env.ptr_type, 4);
+    cg_ir_variable_t *value = add_local(&env, func, "value", env.int_type, 5);
+    CG_TEST_ASSERT(runner, data != NULL && view != NULL && value != NULL);
+    /* data = malloc(10); view = data; value = *view; *data = 1;
+     * free(data); */
+    cg_ir_stmt_t *stmts[5];
+    stmts[0] = alloc_assign(&env, data, 6);
+    stmts[1] = copy_assign(&env, view, data, 7);
+    stmts[2] = read_deref_assign(&env, value, view, 8);
+    stmts[3] = deref_assign(&env, data, 9);
+    stmts[4] = free_stmt(&env, var_ref(&env, data, 10), 10);
+    CG_TEST_ASSERT(runner, stmts[0] && stmts[1] && stmts[2] && stmts[3] && stmts[4]);
+    cg_ir_function_set_body(func, block_of(&env, stmts, 5, 2));
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
+    CG_TEST_ASSERT(runner, chain_solve(&env, &chain));
+
+    /* The lexical model records the view-read/data-write pair. */
+    CG_TEST_ASSERT_EQ_INT(runner, 2, cg_borrow_event_count(chain.borrows));
+    CG_TEST_ASSERT_EQ_INT(runner, 1, cg_borrow_conflict_count(chain.borrows));
+
+    /* The liveness-backed solve terminates the view borrow at its last use
+     * (statement 2): the later write does not overlap it. */
+    cg_lifetime_solution_t *lifetimes = cg_lifetime_solve(chain.ownership);
+    cg_borrow_solution_t *nll =
+        lifetimes != NULL ? cg_borrow_solve_with_lifetimes(chain.ownership, lifetimes) : NULL;
+    CG_TEST_ASSERT(runner, nll != NULL);
+    if (nll != NULL) {
+        CG_TEST_ASSERT_EQ_INT(runner, 2, cg_borrow_event_count(nll));
+        CG_TEST_ASSERT_EQ_INT(runner, 0, cg_borrow_conflict_count(nll));
+        cg_borrow_solution_free(nll);
+    }
+    cg_lifetime_solution_free(lifetimes);
+    chain_free(&chain);
+    env_free(&env);
+    return 0;
+}
+
+/* The non-lexical model keeps a pair when the earlier borrow's variable is
+ * used again after the later access: `view` re-read after the write extends
+ * its region over the write. The lexical model records one more pair (the
+ * write and the second view read), the liveness-backed solve drops it. */
+static int test_nll_same_block_retains(cg_test_runner_t *runner) {
+    borrow_env_t env;
+    borrow_chain_t chain;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_function_t *func = add_function(&env, "nll_retains");
+    CG_TEST_ASSERT(runner, func != NULL);
+    cg_ir_variable_t *data = add_local(&env, func, "data", env.ptr_type, 3);
+    cg_ir_variable_t *view = add_local(&env, func, "view", env.ptr_type, 4);
+    cg_ir_variable_t *value_a = add_local(&env, func, "value_a", env.int_type, 5);
+    cg_ir_variable_t *value_b = add_local(&env, func, "value_b", env.int_type, 6);
+    CG_TEST_ASSERT(runner, data != NULL && view != NULL && value_a != NULL && value_b != NULL);
+    /* data = malloc(10); view = data; value_a = *view; *data = 1;
+     * value_b = *view; */
+    cg_ir_stmt_t *stmts[5];
+    stmts[0] = alloc_assign(&env, data, 7);
+    stmts[1] = copy_assign(&env, view, data, 8);
+    stmts[2] = read_deref_assign(&env, value_a, view, 9);
+    stmts[3] = deref_assign(&env, data, 10);
+    stmts[4] = read_deref_assign(&env, value_b, view, 11);
+    CG_TEST_ASSERT(runner, stmts[0] && stmts[1] && stmts[2] && stmts[3] && stmts[4]);
+    cg_ir_function_set_body(func, block_of(&env, stmts, 5, 2));
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
+    CG_TEST_ASSERT(runner, chain_solve(&env, &chain));
+
+    /* Three events (two view reads, one data write); the lexical model
+     * records both overlapping pairs. */
+    CG_TEST_ASSERT_EQ_INT(runner, 3, cg_borrow_event_count(chain.borrows));
+    CG_TEST_ASSERT_EQ_INT(runner, 2, cg_borrow_conflict_count(chain.borrows));
+
+    /* The liveness-backed solve keeps the first pair (the view borrow is
+     * still live at the write — `view` is used again after it) and drops
+     * the write/second-read pair (the data borrow ended at the write). */
+    cg_lifetime_solution_t *lifetimes = cg_lifetime_solve(chain.ownership);
+    cg_borrow_solution_t *nll =
+        lifetimes != NULL ? cg_borrow_solve_with_lifetimes(chain.ownership, lifetimes) : NULL;
+    CG_TEST_ASSERT(runner, nll != NULL);
+    if (nll != NULL) {
+        CG_TEST_ASSERT_EQ_INT(runner, 3, cg_borrow_event_count(nll));
+        CG_TEST_ASSERT_EQ_INT(runner, 1, cg_borrow_conflict_count(nll));
+        const cg_borrow_conflict_t *conflict = cg_borrow_conflict_at(nll, 0);
+        CG_TEST_ASSERT(runner, conflict != NULL && conflict->overlap == CG_BORROW_OVERLAP_PROVEN);
+        cg_borrow_solution_free(nll);
+    }
+    cg_lifetime_solution_free(lifetimes);
+    chain_free(&chain);
+    env_free(&env);
+    return 0;
+}
+
+/* Non-lexical termination across blocks: the data write happens in the
+ * conditional branch and `data` is never used again — the alias write after
+ * the merge does not overlap the (ended) data borrow. The lexical model
+ * records the may-overlap. */
+static int test_nll_cross_block_terminates(cg_test_runner_t *runner) {
+    borrow_env_t env;
+    borrow_chain_t chain;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_function_t *func = add_function(&env, "nll_cross_block");
+    CG_TEST_ASSERT(runner, func != NULL);
+    cg_ir_variable_t *data = add_local(&env, func, "data", env.ptr_type, 3);
+    cg_ir_variable_t *alias = add_local(&env, func, "alias", env.ptr_type, 4);
+    cg_ir_variable_t *cond = add_param(&env, func, "cond", env.int_type, 5);
+    CG_TEST_ASSERT(runner, data != NULL && alias != NULL && cond != NULL);
+    cg_ir_stmt_t *branch_stmt = deref_assign(&env, data, 8);
+    CG_TEST_ASSERT(runner, branch_stmt != NULL);
+    cg_ir_stmt_t *branch = block_of(&env, &branch_stmt, 1, 7);
+    cg_ir_expr_t *cond_expr = var_ref(&env, cond, 9);
+    CG_TEST_ASSERT(runner, branch != NULL && cond_expr != NULL);
+    cg_ir_stmt_t *if_stmt = cg_ir_stmt_if(env.module, cond_expr, branch, NULL, span_on_line(10));
+    cg_ir_stmt_t *tail_stmt = deref_assign(&env, alias, 11);
+    CG_TEST_ASSERT(runner, tail_stmt != NULL);
+    cg_ir_stmt_t *stmts[4];
+    stmts[0] = alloc_assign(&env, data, 4);
+    stmts[1] = copy_assign(&env, alias, data, 5);
+    stmts[2] = if_stmt;
+    stmts[3] = tail_stmt;
+    CG_TEST_ASSERT(runner, stmts[0] && stmts[1] && stmts[2] && stmts[3]);
+    cg_ir_function_set_body(func, block_of(&env, stmts, 4, 2));
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
+    CG_TEST_ASSERT(runner, chain_solve(&env, &chain));
+
+    /* The lexical model records the branch/tail may-overlap. */
+    CG_TEST_ASSERT_EQ_INT(runner, 2, cg_borrow_event_count(chain.borrows));
+    CG_TEST_ASSERT_EQ_INT(runner, 1, cg_borrow_conflict_count(chain.borrows));
+
+    /* The liveness-backed solve drops it: `data` is not used in or after
+     * the tail block, so the branch's borrow ended before the tail write. */
+    cg_lifetime_solution_t *lifetimes = cg_lifetime_solve(chain.ownership);
+    cg_borrow_solution_t *nll =
+        lifetimes != NULL ? cg_borrow_solve_with_lifetimes(chain.ownership, lifetimes) : NULL;
+    CG_TEST_ASSERT(runner, nll != NULL);
+    if (nll != NULL) {
+        CG_TEST_ASSERT_EQ_INT(runner, 2, cg_borrow_event_count(nll));
+        CG_TEST_ASSERT_EQ_INT(runner, 0, cg_borrow_conflict_count(nll));
+        cg_borrow_solution_free(nll);
+    }
+    cg_lifetime_solution_free(lifetimes);
+    chain_free(&chain);
+    env_free(&env);
+    return 0;
+}
+
+/* The non-lexical model keeps a cross-block pair when the earlier borrow's
+ * variable is used at or after the later access: the tail block re-reads
+ * `data` after the alias write, so the branch's borrow may still be live at
+ * the tail write. The same-block alias-read/data pair in the tail is dropped
+ * (the data borrow there starts and ends within the tail block, after the
+ * alias write — the pair's earlier variable, `alias`, is not used again). */
+static int test_nll_cross_block_retains(cg_test_runner_t *runner) {
+    borrow_env_t env;
+    borrow_chain_t chain;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_function_t *func = add_function(&env, "nll_cross_retains");
+    CG_TEST_ASSERT(runner, func != NULL);
+    cg_ir_variable_t *data = add_local(&env, func, "data", env.ptr_type, 3);
+    cg_ir_variable_t *alias = add_local(&env, func, "alias", env.ptr_type, 4);
+    cg_ir_variable_t *value = add_local(&env, func, "value", env.int_type, 5);
+    cg_ir_variable_t *cond = add_param(&env, func, "cond", env.int_type, 6);
+    CG_TEST_ASSERT(runner, data != NULL && alias != NULL && value != NULL && cond != NULL);
+    cg_ir_stmt_t *branch_stmt = deref_assign(&env, data, 9);
+    CG_TEST_ASSERT(runner, branch_stmt != NULL);
+    cg_ir_stmt_t *branch = block_of(&env, &branch_stmt, 1, 8);
+    cg_ir_expr_t *cond_expr = var_ref(&env, cond, 10);
+    CG_TEST_ASSERT(runner, branch != NULL && cond_expr != NULL);
+    cg_ir_stmt_t *if_stmt = cg_ir_stmt_if(env.module, cond_expr, branch, NULL, span_on_line(11));
+    cg_ir_stmt_t *tail_stmt = deref_assign(&env, alias, 12);
+    cg_ir_stmt_t *tail_read = read_deref_assign(&env, value, data, 13);
+    CG_TEST_ASSERT(runner, tail_stmt != NULL && tail_read != NULL);
+    cg_ir_stmt_t *stmts[5];
+    stmts[0] = alloc_assign(&env, data, 4);
+    stmts[1] = copy_assign(&env, alias, data, 5);
+    stmts[2] = if_stmt;
+    stmts[3] = tail_stmt;
+    stmts[4] = tail_read;
+    CG_TEST_ASSERT(runner, stmts[0] && stmts[1] && stmts[2] && stmts[3] && stmts[4]);
+    cg_ir_function_set_body(func, block_of(&env, stmts, 5, 2));
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
+    CG_TEST_ASSERT(runner, chain_solve(&env, &chain));
+
+    /* Three events (branch write, tail write, tail read); the lexical model
+     * records the cross-block may-overlap and the tail same-block pair. */
+    CG_TEST_ASSERT_EQ_INT(runner, 3, cg_borrow_event_count(chain.borrows));
+    CG_TEST_ASSERT_EQ_INT(runner, 2, cg_borrow_conflict_count(chain.borrows));
+
+    /* The liveness-backed solve keeps the cross-block pair (the tail re-read
+     * keeps `data`'s branch borrow possibly live at the tail write) and drops
+     * the tail pair (`alias` is not used after the tail write). */
+    cg_lifetime_solution_t *lifetimes = cg_lifetime_solve(chain.ownership);
+    cg_borrow_solution_t *nll =
+        lifetimes != NULL ? cg_borrow_solve_with_lifetimes(chain.ownership, lifetimes) : NULL;
+    CG_TEST_ASSERT(runner, nll != NULL);
+    if (nll != NULL) {
+        CG_TEST_ASSERT_EQ_INT(runner, 3, cg_borrow_event_count(nll));
+        CG_TEST_ASSERT_EQ_INT(runner, 1, cg_borrow_conflict_count(nll));
+        const cg_borrow_conflict_t *conflict = cg_borrow_conflict_at(nll, 0);
+        CG_TEST_ASSERT(runner,
+                       conflict != NULL && conflict->overlap == CG_BORROW_OVERLAP_POTENTIAL);
+        cg_borrow_solution_free(nll);
+    }
+    cg_lifetime_solution_free(lifetimes);
+    chain_free(&chain);
+    env_free(&env);
+    return 0;
+}
+
+/* The lifetime linkage is validated: a foreign lifetime solution is
+ * rejected, NULL runs the lexical model (identical facts), and a NULL
+ * ownership solution answers NULL. */
+static int test_nll_validation(cg_test_runner_t *runner) {
+    borrow_env_t env_a;
+    borrow_env_t env_b;
+    borrow_chain_t chain_a;
+    borrow_chain_t chain_b;
+    CG_TEST_ASSERT(runner, env_init(&env_a));
+    CG_TEST_ASSERT(runner, env_init(&env_b));
+    cg_ir_function_t *func_a = add_function(&env_a, "case_a");
+    cg_ir_function_t *func_b = add_function(&env_b, "case_b");
+    CG_TEST_ASSERT(runner, func_a != NULL && func_b != NULL);
+    cg_ir_variable_t *data_a = add_local(&env_a, func_a, "data", env_a.ptr_type, 3);
+    cg_ir_variable_t *alias_a = add_local(&env_a, func_a, "alias", env_a.ptr_type, 4);
+    cg_ir_variable_t *data_b = add_local(&env_b, func_b, "data", env_b.ptr_type, 3);
+    CG_TEST_ASSERT(runner, data_a != NULL && alias_a != NULL && data_b != NULL);
+    cg_ir_stmt_t *stmts_a[3];
+    stmts_a[0] = alloc_assign(&env_a, data_a, 5);
+    stmts_a[1] = copy_assign(&env_a, alias_a, data_a, 6);
+    stmts_a[2] = deref_assign(&env_a, alias_a, 7);
+    cg_ir_stmt_t *stmts_b[2];
+    stmts_b[0] = alloc_assign(&env_b, data_b, 5);
+    stmts_b[1] = deref_assign(&env_b, data_b, 6);
+    CG_TEST_ASSERT(runner, stmts_a[0] && stmts_a[1] && stmts_a[2] && stmts_b[0] && stmts_b[1]);
+    cg_ir_function_set_body(func_a, block_of(&env_a, stmts_a, 3, 2));
+    cg_ir_function_set_body(func_b, block_of(&env_b, stmts_b, 2, 2));
+    CG_TEST_ASSERT(runner, env_add_cfg(&env_a, func_a));
+    CG_TEST_ASSERT(runner, env_add_cfg(&env_b, func_b));
+    CG_TEST_ASSERT(runner, chain_solve(&env_a, &chain_a));
+    CG_TEST_ASSERT(runner, chain_solve(&env_b, &chain_b));
+
+    /* A foreign lifetime solution is rejected. */
+    cg_lifetime_solution_t *foreign = cg_lifetime_solve(chain_b.ownership);
+    CG_TEST_ASSERT(runner, foreign != NULL);
+    CG_TEST_ASSERT(runner, cg_borrow_solve_with_lifetimes(chain_a.ownership, foreign) == NULL);
+
+    /* NULL runs the lexical model: identical events and conflicts. */
+    cg_borrow_solution_t *lexical = cg_borrow_solve_with_lifetimes(chain_a.ownership, NULL);
+    CG_TEST_ASSERT(runner, lexical != NULL);
+    if (lexical != NULL) {
+        bool same = cg_borrow_event_count(lexical) == cg_borrow_event_count(chain_a.borrows) &&
+                    cg_borrow_conflict_count(lexical) == cg_borrow_conflict_count(chain_a.borrows);
+        CG_TEST_ASSERT_EQ_INT(runner, 1, same ? 1 : 0);
+        cg_borrow_solution_free(lexical);
+    }
+
+    /* A NULL ownership solution answers NULL even with a lifetime solution. */
+    CG_TEST_ASSERT(runner, cg_borrow_solve_with_lifetimes(NULL, foreign) == NULL);
+
+    cg_lifetime_solution_free(foreign);
+    chain_free(&chain_a);
+    chain_free(&chain_b);
+    env_free(&env_a);
+    env_free(&env_b);
+    return 0;
+}
+
 int main(void) {
     cg_test_runner_t runner = {0, 0, 0};
     CG_TEST_RUN(&runner, test_invalid_input);
@@ -807,6 +1083,11 @@ int main(void) {
     CG_TEST_RUN(&runner, test_modeled_access_records_event);
     CG_TEST_RUN(&runner, test_explain);
     CG_TEST_RUN(&runner, test_determinism);
+    CG_TEST_RUN(&runner, test_nll_same_block_terminates);
+    CG_TEST_RUN(&runner, test_nll_same_block_retains);
+    CG_TEST_RUN(&runner, test_nll_cross_block_terminates);
+    CG_TEST_RUN(&runner, test_nll_cross_block_retains);
+    CG_TEST_RUN(&runner, test_nll_validation);
     printf("unit_borrow: %d/%d passed\n", runner.passed, runner.total);
     return runner.failed == 0 ? 0 : 1;
 }

@@ -48,8 +48,8 @@
 
 /*
  * What kind of finding was identified (the finding vocabulary of the
- * analysis layers: the memory-safety detectors emit the native-defect
- * kinds, the borrow scan emits the policy kind).
+ * analysis layers: the memory-safety detectors and the lifetime scan emit
+ * the native-defect kinds, the borrow scan emits the policy kind).
  */
 typedef enum cg_diag_finding_kind {
     /* A pointer may reference a resource after its release. */
@@ -69,6 +69,10 @@ typedef enum cg_diag_finding_kind {
      * violate the exclusive-borrow policy (an ownership-policy violation,
      * not a native memory-safety defect). */
     CG_DIAG_CONFLICTING_BORROW,
+    /* A returned pointer references storage whose lifetime ends with the
+     * function (a native C lifetime defect: the storage is a local variable
+     * or parameter of the returned-from function). */
+    CG_DIAG_DANGLING_REFERENCE,
 } cg_diag_finding_kind_t;
 
 /* How severe the finding is. */
@@ -96,8 +100,9 @@ typedef enum cg_diag_confidence {
 
 /* What kind of finding it is (the specification's four categories). The
  * ownership-policy and analysis-limitation categories complete the
- * vocabulary; the memory-safety detectors emit the first two and the
- * borrow scan emits the ownership-policy category. */
+ * vocabulary; the memory-safety detectors and the lifetime scan emit the
+ * native-defect categories and the borrow scan emits the ownership-policy
+ * category. */
 typedef enum cg_diag_category {
     /* A native memory-safety defect. */
     CG_DIAG_CATEGORY_NATIVE = 0,

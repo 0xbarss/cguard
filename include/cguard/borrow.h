@@ -3,6 +3,7 @@
 
 #include "cguard/diagnostic.h"
 #include "cguard/ir.h"
+#include "cguard/lifetime.h"
 #include "cguard/ownership.h"
 
 #include <stdbool.h>
@@ -33,10 +34,15 @@
  *    as `x = *p`) is an immutable borrow.
  *
  * Known limitations (documented boundaries of this layer):
- *  - Borrow liveness is lexical and conservative: a borrow is live from its
- *    access until the end of the function, so an overlap across blocks rests
- *    on block reachability (may semantics). Liveness-based termination (a
- *    borrow ending at its last use) refines this.
+ *  - Borrow termination: with a lifetime solution (`cg_borrow_solve_with_
+ *    lifetimes`), a borrow ends at the last use of its pointer variable —
+ *    the non-lexical model: a same-block pair conflicts only when the
+ *    earlier borrow's variable is still usable at the later access, and a
+ *    cross-block pair is kept only when a CFG visit order permits the two
+ *    borrows to be simultaneously live. Without one (`cg_borrow_solve`),
+ *    liveness is lexical and conservative: a borrow is live from its access
+ *    until the end of the function, so an overlap across blocks rests on
+ *    block reachability (may semantics).
  *  - Block-granularity points-to: the sets an access is resolved against are
  *    the block's exit states (the same boundary the memory-safety detectors
  *    document); a pointer reassigned later in the block reads at its exit
@@ -143,11 +149,40 @@ typedef struct cg_borrow_solution {
  * events of one resource through different variables are paired when their
  * lifetimes overlap and at least one access is a write.
  *
+ * The pairing uses the lexical-conservative lifetime model: a borrow is live
+ * from its access until the end of the function, so a pair overlaps when the
+ * blocks' mutual reachability permits it (see cg_borrow_solve_with_lifetimes
+ * for the liveness-based refinement).
+ *
  * Returns NULL when `ownership` is NULL, its points-to solution is NULL, or
  * memory allocation fails. An ownership solution without resources yields a
  * valid solution with zero events and zero conflicts.
  */
 cg_borrow_solution_t *cg_borrow_solve(const cg_own_solution_t *ownership);
+
+/*
+ * Builds the borrow facts with liveness-based (non-lexical) borrow
+ * termination: the same events, but a pair is recorded only when the two
+ * borrows may still be simultaneously live at the later access, per the
+ * last-use facts of `lifetimes`:
+ *  - within one block, the earlier borrow's variable must be usable at the
+ *    later access's statement or after the block (statement positions are
+ *    exact; the any-occurrence liveness over-approximates true use sets, so
+ *    a dropped pair was already unreachable on every path where the two
+ *    borrows could overlap);
+ *  - across blocks, the pair is kept only when a CFG visit order permits
+ *    the overlap: forward reachability with the first borrow's variable
+ *    usable at or after the later access, or backward reachability with the
+ *    symmetric condition for the second borrow's variable.
+ *
+ * `lifetimes` must have been built from the same ownership solution (the
+ * layer validates the linkage); NULL runs the lexical-conservative model of
+ * cg_borrow_solve. Returns NULL when `ownership` is NULL, its points-to
+ * solution is NULL, `lifetimes` is foreign to `ownership`, or memory
+ * allocation fails.
+ */
+cg_borrow_solution_t *cg_borrow_solve_with_lifetimes(const cg_own_solution_t *ownership,
+                                                     const cg_lifetime_solution_t *lifetimes);
 
 /* Releases solution-owned storage; the ownership inference, points-to
  * solution, and CFGs stay owned by their creators. */
