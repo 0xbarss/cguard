@@ -121,12 +121,12 @@ static bool run_pipeline(regression_run_t *run, const char *fixture_name, bool a
         run->cfgs[run->cfg_count++] = cfg;
     }
 
-    run->points_to = cg_pt_solve_flow(run->module, run_cfg_view(run), run->cfg_count);
+    run->points_to = cg_pt_solve_flow(run->module, run_cfg_view(run), run->cfg_count, NULL);
     if (run->points_to == NULL) {
         run_free(run);
         return false;
     }
-    run->resources = cg_resource_solve(run->points_to);
+    run->resources = cg_resource_solve(run->points_to, NULL);
     if (run->resources == NULL) {
         run_free(run);
         return false;

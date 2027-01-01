@@ -100,6 +100,16 @@ cg_config_t *cg_config_parse_string(const char *text, cg_config_issue_t **issues
 cg_config_t *cg_config_parse_file(const char *path, cg_config_issue_t **issues,
                                   size_t *issue_count);
 
+/*
+ * Builds a contract registry from the validated document: every
+ * `[functions.NAME]` entry becomes a user contract in document order. The
+ * name and parameter entries are deep-copied, so the document may be freed
+ * independently of the registry. Returns an owned registry (empty for a
+ * document with no function entries), or NULL when `config` is NULL or
+ * memory allocation fails.
+ */
+cg_contract_registry_t *cg_contract_registry_from_config(const cg_config_t *config);
+
 /* Releases document-owned storage; a NULL document is ignored. */
 void cg_config_free(cg_config_t *config);
 

@@ -327,14 +327,14 @@ static int test_bench_alias_workload(cg_test_runner_t *runner) {
 
     /* Flow-insensitive baseline. */
     double start = bench_now_seconds();
-    cg_pt_solution_t *insensitive = cg_pt_solve(env.module);
+    cg_pt_solution_t *insensitive = cg_pt_solve(env.module, NULL);
     double insensitive_seconds = bench_now_seconds() - start;
     CG_TEST_ASSERT(runner, insensitive != NULL && insensitive->converged);
 
     /* Flow-sensitive solve over the function CFG. */
     start = bench_now_seconds();
     const cg_cfg_t *const cfgs[1] = {env.cfg};
-    cg_pt_flow_solution_t *flow = cg_pt_solve_flow(env.module, cfgs, 1);
+    cg_pt_flow_solution_t *flow = cg_pt_solve_flow(env.module, cfgs, 1, NULL);
     double flow_seconds = bench_now_seconds() - start;
     CG_TEST_ASSERT(runner, flow != NULL && flow->base.converged && flow->iterations > 0);
 
@@ -399,12 +399,12 @@ static int test_bench_alias_workload(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, node_ptr_node != NULL && node_ptr_node->point_to_count == 2);
 
     /* Determinism: a second run reproduces the counts and the profiles. */
-    cg_pt_solution_t *insensitive_again = cg_pt_solve(env.module);
+    cg_pt_solution_t *insensitive_again = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, insensitive_again != NULL);
     CG_TEST_ASSERT(runner,
                    insensitive_again->node_count == insensitive->node_count &&
                        insensitive_again->constraint_count == insensitive->constraint_count);
-    cg_pt_flow_solution_t *flow_again = cg_pt_solve_flow(env.module, cfgs, 1);
+    cg_pt_flow_solution_t *flow_again = cg_pt_solve_flow(env.module, cfgs, 1, NULL);
     CG_TEST_ASSERT(runner, flow_again != NULL);
     CG_TEST_ASSERT(runner, flow_again->base.node_count == flow->base.node_count &&
                                flow_again->total_state_blocks == flow->total_state_blocks);

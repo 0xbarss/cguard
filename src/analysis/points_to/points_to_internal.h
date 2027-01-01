@@ -2,6 +2,7 @@
 #define CGUARD_POINTS_TO_INTERNAL_H
 
 #include "cguard/analysis.h"
+#include "cguard/contracts.h"
 #include "cguard/ir.h"
 
 #include <stddef.h>
@@ -85,6 +86,10 @@ typedef struct cg_pt_builder {
     size_t constraint_capacity;
     /* Shared unknown object; CG_PT_NO_INDEX until first needed. */
     size_t unknown_object;
+    /* Borrowed user contract registry the allocator/release recognizers are
+     * consulted under (NULL = built-in models alone); set by the solve entry
+     * point and read during constraint generation. */
+    const cg_contract_registry_t *contracts;
     /* Modeled pointer-operation events (free/realloc replacement) recorded
      * during generation, in constraint-stream order. */
     cg_pt_event_t *events;

@@ -247,11 +247,11 @@ static void chain_free(ms_chain_t *chain) {
 
 static bool chain_solve(ms_env_t *env, ms_chain_t *chain) {
     memset(chain, 0, sizeof(*chain));
-    chain->points_to = cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count);
+    chain->points_to = cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count, NULL);
     if (chain->points_to == NULL) {
         return false;
     }
-    chain->resources = cg_resource_solve(chain->points_to);
+    chain->resources = cg_resource_solve(chain->points_to, NULL);
     if (chain->resources == NULL) {
         chain_free(chain);
         return false;

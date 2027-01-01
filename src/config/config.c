@@ -1199,3 +1199,63 @@ void cg_config_issues_free(cg_config_issue_t *issues, size_t issue_count) {
     }
     free(issues);
 }
+
+/* Copies one document parameter entry list into an owned contract parameter
+ * array; NULL when the function declares none. */
+static cg_contract_parameter_t *cfg_contract_parameters_copy(const cg_config_function_t *function) {
+    if (function->parameter_count == 0) {
+        return NULL;
+    }
+    cg_contract_parameter_t *parameters =
+        (cg_contract_parameter_t *)malloc(function->parameter_count * sizeof(*parameters));
+    if (parameters == NULL) {
+        return NULL;
+    }
+    for (size_t idx = 0; idx < function->parameter_count; idx++) {
+        parameters[idx].index = function->parameters[idx].index;
+        parameters[idx].behavior = function->parameters[idx].behavior;
+    }
+    return parameters;
+}
+
+cg_contract_registry_t *cg_contract_registry_from_config(const cg_config_t *config) {
+    if (config == NULL) {
+        return NULL;
+    }
+    cg_contract_registry_t *registry = (cg_contract_registry_t *)calloc(1, sizeof(*registry));
+    if (registry == NULL) {
+        return NULL;
+    }
+    if (config->function_count > 0) {
+        registry->contracts =
+            (cg_contract_t *)calloc(config->function_count, sizeof(*registry->contracts));
+        if (registry->contracts == NULL) {
+            free(registry);
+            return NULL;
+        }
+    }
+    for (size_t idx = 0; idx < config->function_count; idx++) {
+        const cg_config_function_t *function = &config->functions[idx];
+        size_t name_length = strlen(function->name);
+        char *name = (char *)malloc(name_length + 1);
+        if (name == NULL) {
+            cg_contract_registry_free(registry);
+            return NULL;
+        }
+        memcpy(name, function->name, name_length + 1);
+        /* Commit the name before building the parameters so the single
+         * cleanup path releases a partially built entry too. */
+        registry->contracts[idx].name = name;
+        registry->contracts[idx].has_return = function->has_return;
+        registry->contracts[idx].return_behavior = function->return_behavior;
+        registry->contracts[idx].parameter_count = function->parameter_count;
+        registry->count = idx + 1;
+        cg_contract_parameter_t *parameters = cfg_contract_parameters_copy(function);
+        if (function->parameter_count > 0 && parameters == NULL) {
+            cg_contract_registry_free(registry);
+            return NULL;
+        }
+        registry->contracts[idx].parameters = parameters;
+    }
+    return registry;
+}

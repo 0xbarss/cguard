@@ -104,6 +104,7 @@ add_library(cguard_core STATIC
     src/config/config.c
     src/contracts/contracts.c
     src/diagnostics/diagnostic.c
+    src/diagnostics/contract_validation.c
     src/frontend/ast.c
     src/frontend/ast_extract.c
     src/frontend/frontend.c
@@ -226,6 +227,12 @@ if(BUILD_TESTING)
     target_link_libraries(cguard_unit_contracts_test PRIVATE cguard_core)
     add_test(NAME cguard_unit_contracts_test COMMAND cguard_unit_contracts_test)
 
+    add_executable(cguard_unit_contract_validation_test
+        tests/unit/test_contract_validation.c)
+    target_link_libraries(cguard_unit_contract_validation_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_contract_validation_test
+        COMMAND cguard_unit_contract_validation_test)
+
     add_executable(cguard_regression_summaries_test
         tests/regression/test_summaries_regression.c)
     target_link_libraries(cguard_regression_summaries_test PRIVATE cguard_core)
@@ -245,6 +252,16 @@ if(BUILD_TESTING)
     )
     add_test(NAME cguard_regression_memory_safety_test
         COMMAND cguard_regression_memory_safety_test)
+
+    add_executable(cguard_regression_contracts_test
+        tests/regression/test_contracts_regression.c)
+    target_link_libraries(cguard_regression_contracts_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_regression_contracts_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/fixtures"
+    )
+    add_test(NAME cguard_regression_contracts_test
+        COMMAND cguard_regression_contracts_test)
 
     add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
     target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)

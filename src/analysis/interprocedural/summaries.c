@@ -129,6 +129,10 @@ typedef struct cg_sum_fp_map cg_sum_fp_map_t;
 typedef struct cg_sum_analysis {
     const cg_sum_solution_t *solution;
     const cg_resource_solution_t *resources;
+    /* Borrowed user contract registry the allocator/release recognizers and
+     * the external-call contract lookups are consulted under (NULL =
+     * built-in models alone); shared by every function's analysis. */
+    const cg_contract_registry_t *contracts;
     const cg_cfg_t *cfg;
     size_t function;
     /* Variable slots: the function's parameters then its locals (IR order). */
@@ -589,7 +593,7 @@ typedef bool (*cg_sum_visit_fn)(size_t source, void *user);
 static bool cg_sum_visit_call_source(const cg_sum_analysis_t *analysis, const cg_ir_expr_t *call,
                                      cg_sum_visit_fn visit, void *user, bool allow_unnamed) {
     cg_resource_alloc_kind_t kind;
-    if (cg_resource_call_alloc_kind(call, &kind)) {
+    if (cg_resource_call_alloc_kind(call, &kind, analysis->contracts)) {
         size_t resource = cg_sum_resource_of_call(analysis, call);
         if (resource != CG_SUM_NO_RESOURCE) {
             return visit(analysis->param_count + resource, user);
@@ -926,14 +930,15 @@ static bool cg_sum_record_external_escapes(cg_sum_analysis_t *analysis, const un
  * call site passing incoming values or own resources to consuming callees
  * (every resolved target of a function pointer, as a may-union); and the
  * uncertainty + argument escapes of a call whose callee stays unknown. A
- * built-in contract model covers an external callee — one without a module
- * declaration or a call to a declaration (which carries no body facts): the
- * call records no unresolved call site (its ownership behavior is modeled)
- * and its contracted parameters keep their arguments from escaping. */
+ * contract model — a user contract from the registry or a built-in library
+ * model — covers an external callee: one without a module declaration or a
+ * call to a declaration (which carries no body facts). The call records no
+ * unresolved call site (its ownership behavior is modeled) and its contracted
+ * parameters keep their arguments from escaping. */
 static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned char *state,
                                     const cg_ir_expr_t *call) {
     cg_resource_alloc_kind_t alloc_kind;
-    if (cg_resource_call_is_release(call)) {
+    if (cg_resource_call_is_release(call, analysis->contracts)) {
         if (call->as.call.arg_count >= 1 && call->as.call.args[0] != NULL) {
             cg_sum_call_context_t ctx = {analysis, state, call, CG_SUM_NO_FUNCTION, 0};
             return cg_sum_visit_expr(analysis, state, call->as.call.args[0], cg_sum_visit_released,
@@ -941,7 +946,7 @@ static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned 
         }
         return true;
     }
-    if (cg_resource_call_alloc_kind(call, &alloc_kind)) {
+    if (cg_resource_call_alloc_kind(call, &alloc_kind, analysis->contracts)) {
         return true;
     }
     cg_sum_callee_t callee;
@@ -956,7 +961,8 @@ static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned 
     }
     bool unresolved = callee.function_count == 0 || callee.external_name != NULL;
     const cg_contract_t *contract =
-        callee.external_name != NULL ? cg_contract_find_builtin(callee.external_name) : NULL;
+        callee.external_name != NULL ? cg_contract_find(analysis->contracts, callee.external_name)
+                                     : NULL;
     const char *contract_name = callee.external_name;
     /* A call to a declaration resolves to a module function that carries no
      * body facts; a library model for the name still applies to it. */
@@ -965,7 +971,7 @@ static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned 
             const cg_ir_function_t *target =
                 cg_ir_module_function_at(analysis->solution->module, callee.functions[idx]);
             if (target != NULL && target->body == NULL) {
-                contract = cg_contract_find_builtin(target->name);
+                contract = cg_contract_find(analysis->contracts, target->name);
                 contract_name = target->name;
             }
         }
@@ -1122,7 +1128,7 @@ static void cg_sum_set_row_from_expr(cg_sum_analysis_t *analysis, unsigned char 
     case CG_IR_EXPR_CALL: {
         cg_sum_row_clear(state, slot, analysis->row_bytes);
         cg_resource_alloc_kind_t kind;
-        if (cg_resource_call_alloc_kind(expr, &kind)) {
+        if (cg_resource_call_alloc_kind(expr, &kind, analysis->contracts)) {
             size_t resource = cg_sum_resource_of_call(analysis, expr);
             if (resource != CG_SUM_NO_RESOURCE) {
                 cg_sum_row_set(state, slot, analysis->param_count + resource, analysis->row_bytes);
@@ -2195,6 +2201,8 @@ static bool cg_sum_summary_equal(const cg_sum_function_summary_t *left,
 
 typedef struct cg_sum_processor {
     cg_sum_solution_t *solution;
+    /* Borrowed user contract registry (NULL = built-in models alone). */
+    const cg_contract_registry_t *contracts;
     const cg_sum_fp_map_t *fp_maps;
     const cg_cfg_t *const *cfgs;
     const size_t *caller_offsets;
@@ -2212,11 +2220,13 @@ typedef struct cg_sum_processor {
 } cg_sum_processor_t;
 
 static bool cg_sum_processor_init(cg_sum_processor_t *proc, cg_sum_solution_t *solution,
+                                  const cg_contract_registry_t *contracts,
                                   const cg_sum_fp_map_t *fp_maps, const cg_cfg_t *const *cfgs,
                                   const size_t *caller_offsets, const size_t *caller_items,
                                   size_t caller_items_count, const bool *self_edge) {
     memset(proc, 0, sizeof(*proc));
     proc->solution = solution;
+    proc->contracts = contracts;
     proc->fp_maps = fp_maps;
     proc->cfgs = cfgs;
     proc->caller_offsets = caller_offsets;
@@ -2256,6 +2266,7 @@ static bool cg_sum_analyze_into(cg_sum_processor_t *proc, size_t function,
     memset(&analysis, 0, sizeof(analysis));
     analysis.solution = proc->solution;
     analysis.resources = proc->solution->resources;
+    analysis.contracts = proc->contracts;
     analysis.cfg = proc->cfgs[function];
     analysis.function = function;
     analysis.fp_map = &proc->fp_maps[function];
@@ -2404,7 +2415,8 @@ static bool cg_sum_validate_cfgs(const cg_ir_module_t *module, const cg_cfg_t *c
 }
 
 cg_sum_solution_t *cg_sum_solve(const cg_ir_module_t *module, const cg_cfg_t *const *cfgs,
-                                size_t cfg_count, const cg_resource_solution_t *resources) {
+                                size_t cfg_count, const cg_resource_solution_t *resources,
+                                const cg_contract_registry_t *contracts) {
     if (module == NULL || resources == NULL || (cfgs == NULL && cfg_count > 0)) {
         return NULL;
     }
@@ -2483,8 +2495,9 @@ cg_sum_solution_t *cg_sum_solve(const cg_ir_module_t *module, const cg_cfg_t *co
     }
     if (!failed) {
         cg_sum_processor_t proc;
-        bool proc_ok = cg_sum_processor_init(&proc, solution, fp_maps, cfgs, caller_offsets,
-                                             caller_items, edges.edge_count, self_edge);
+        bool proc_ok =
+            cg_sum_processor_init(&proc, solution, contracts, fp_maps, cfgs, caller_offsets,
+                                  caller_items, edges.edge_count, self_edge);
         if (proc_ok) {
             proc_ok = cg_sum_process_sccs(&proc, tarjan.sccs, tarjan.scc_count);
         }

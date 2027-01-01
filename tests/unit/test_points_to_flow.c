@@ -175,7 +175,7 @@ static bool set_only(const cg_pt_set_t *set, size_t object) {
 /* --- Tests --- */
 
 static int test_null_and_invalid_args(cg_test_runner_t *runner) {
-    CG_TEST_ASSERT(runner, cg_pt_solve_flow(NULL, NULL, 0) == NULL);
+    CG_TEST_ASSERT(runner, cg_pt_solve_flow(NULL, NULL, 0, NULL) == NULL);
     cg_pt_flow_solution_free(NULL);
     CG_TEST_ASSERT(runner, cg_pt_flow_find_variable_node(NULL, NULL) == NULL);
     CG_TEST_ASSERT(runner, cg_pt_flow_points_to_at(NULL, NULL, 0) == NULL);
@@ -186,20 +186,20 @@ static int test_null_and_invalid_args(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, func != NULL);
     CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
     /* cfg_count must equal the module function count. */
-    CG_TEST_ASSERT(runner, cg_pt_solve_flow(env.module, env_cfg_view(&env), 0) == NULL);
-    CG_TEST_ASSERT(runner, cg_pt_solve_flow(env.module, env_cfg_view(&env), 2) == NULL);
+    CG_TEST_ASSERT(runner, cg_pt_solve_flow(env.module, env_cfg_view(&env), 0, NULL) == NULL);
+    CG_TEST_ASSERT(runner, cg_pt_solve_flow(env.module, env_cfg_view(&env), 2, NULL) == NULL);
     /* A non-NULL cfgs with cfg_count > 0 is required. */
-    CG_TEST_ASSERT(runner, cg_pt_solve_flow(env.module, NULL, 1) == NULL);
+    CG_TEST_ASSERT(runner, cg_pt_solve_flow(env.module, NULL, 1, NULL) == NULL);
 
     cg_pt_flow_solution_t *solution =
-        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count);
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     /* The CFG must be built from the function at its own index: a second
      * function shifts the alignment and invalidates the array. */
     cg_ir_function_t *second = add_function(&env, "g", true);
     CG_TEST_ASSERT(runner, second != NULL && env_add_cfg(&env, second));
     const cg_cfg_t *const swapped[2] = {env.cfgs[1], env.cfgs[0]};
-    CG_TEST_ASSERT(runner, cg_pt_solve_flow(env.module, swapped, 2) == NULL);
+    CG_TEST_ASSERT(runner, cg_pt_solve_flow(env.module, swapped, 2, NULL) == NULL);
     cg_pt_flow_solution_free(solution);
     env_free(&env);
     return 0;
@@ -208,7 +208,7 @@ static int test_null_and_invalid_args(cg_test_runner_t *runner) {
 static int test_empty_module(cg_test_runner_t *runner) {
     flow_env_t env;
     CG_TEST_ASSERT(runner, env_init(&env));
-    cg_pt_flow_solution_t *solution = cg_pt_solve_flow(env.module, NULL, 0);
+    cg_pt_flow_solution_t *solution = cg_pt_solve_flow(env.module, NULL, 0, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     CG_TEST_ASSERT(runner, solution->base.node_count == 0 && solution->base.constraint_count == 0 &&
                                solution->base.converged && solution->base.module == env.module);
@@ -254,7 +254,7 @@ static int test_flow_reassignment_paths(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
 
     cg_pt_flow_solution_t *solution =
-        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count);
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
     CG_TEST_ASSERT(runner,
                    solution != NULL && solution->base.converged && solution->iterations > 0);
     const cg_cfg_t *cfg = env.cfgs[0];
@@ -306,7 +306,7 @@ static int test_flow_straight_line_kill(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
 
     cg_pt_flow_solution_t *solution =
-        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count);
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     const cg_cfg_t *cfg = env.cfgs[0];
     size_t object_a = flow_object_of(solution, var_a);
@@ -356,7 +356,7 @@ static int test_flow_loop_merge(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
 
     cg_pt_flow_solution_t *solution =
-        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count);
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     const cg_cfg_t *cfg = env.cfgs[0];
     size_t object_a = flow_object_of(solution, var_a);
@@ -400,7 +400,7 @@ static int test_flow_load_before_store(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
 
     cg_pt_flow_solution_t *solution =
-        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count);
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     const cg_cfg_t *cfg = env.cfgs[0];
     size_t object_a = flow_object_of(solution, var_a);
@@ -471,7 +471,7 @@ static int test_flow_field_branch_merge(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
 
     cg_pt_flow_solution_t *solution =
-        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count);
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_s = flow_object_of(solution, var_s);
     size_t object_a = flow_object_of(solution, var_a);
@@ -519,7 +519,7 @@ static int test_flow_function_without_cfg(cg_test_runner_t *runner) {
     env.cfg_count = 2;
 
     cg_pt_flow_solution_t *solution =
-        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count);
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     const cg_pt_node_t *node_z = flow_var_node(solution, var_z);
     const cg_pt_node_t *node_p = flow_var_node(solution, var_p);
@@ -651,9 +651,9 @@ static int test_flow_determinism(cg_test_runner_t *runner) {
     cg_cfg_t *cfg = NULL;
     CG_TEST_ASSERT(runner, build_sample_flow_module(&module, &cfg));
     const cg_cfg_t *const cfgs[1] = {cfg};
-    cg_pt_flow_solution_t *first = cg_pt_solve_flow(module, cfgs, 1);
+    cg_pt_flow_solution_t *first = cg_pt_solve_flow(module, cfgs, 1, NULL);
     CG_TEST_ASSERT(runner, first != NULL);
-    cg_pt_flow_solution_t *second = cg_pt_solve_flow(module, cfgs, 1);
+    cg_pt_flow_solution_t *second = cg_pt_solve_flow(module, cfgs, 1, NULL);
     CG_TEST_ASSERT(runner, second != NULL);
     bool same = flow_solutions_match(first, second);
     CG_TEST_ASSERT(runner, same);
@@ -665,7 +665,8 @@ static int test_flow_determinism(cg_test_runner_t *runner) {
     cg_cfg_t *rebuilt_cfg = NULL;
     bool rebuilt_ok = build_sample_flow_module(&rebuilt, &rebuilt_cfg);
     const cg_cfg_t *const rebuilt_cfgs[1] = {rebuilt_cfg};
-    cg_pt_flow_solution_t *third = rebuilt_ok ? cg_pt_solve_flow(rebuilt, rebuilt_cfgs, 1) : NULL;
+    cg_pt_flow_solution_t *third =
+        rebuilt_ok ? cg_pt_solve_flow(rebuilt, rebuilt_cfgs, 1, NULL) : NULL;
     bool rebuilt_match = third != NULL && flow_solutions_match(first, third);
     CG_TEST_ASSERT(runner, rebuilt_match);
 

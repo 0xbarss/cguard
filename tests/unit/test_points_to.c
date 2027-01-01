@@ -158,7 +158,7 @@ static bool points_to_only(const cg_pt_node_t *node, size_t object) {
 /* --- Tests --- */
 
 static int test_null_module_and_free_null(cg_test_runner_t *runner) {
-    CG_TEST_ASSERT(runner, cg_pt_solve(NULL) == NULL);
+    CG_TEST_ASSERT(runner, cg_pt_solve(NULL, NULL) == NULL);
     cg_pt_solution_free(NULL);
     CG_TEST_ASSERT(runner, cg_pt_find_variable_node(NULL, NULL) == NULL);
     CG_TEST_ASSERT(runner, !cg_pt_may_alias(NULL, NULL, NULL));
@@ -168,7 +168,7 @@ static int test_null_module_and_free_null(cg_test_runner_t *runner) {
 static int test_empty_module(cg_test_runner_t *runner) {
     pt_env_t env;
     CG_TEST_ASSERT(runner, env_init(&env));
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     CG_TEST_ASSERT(runner, solution->node_count == 0 && solution->constraint_count == 0 &&
                                solution->converged && solution->module == env.module);
@@ -196,7 +196,7 @@ static int test_address_of_and_copy_chain(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {stmt_one, stmt_two};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 4)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     CG_TEST_ASSERT(runner, solution->constraint_count == 2 && solution->converged);
     size_t object_a = object_of(solution, var_a);
@@ -246,7 +246,7 @@ static int test_store_and_load_through_pointer(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[4] = {stmt_one, stmt_two, stmt_three, stmt_four};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 4, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     CG_TEST_ASSERT(runner, solution->constraint_count == 4);
     size_t object_a = object_of(solution, var_a);
@@ -286,7 +286,7 @@ static int test_unknown_call_result(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {assign_one, assign_two};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     CG_TEST_ASSERT(runner, solution->constraint_count == 2);
     const cg_pt_node_t *node_p = var_node(solution, var_p);
@@ -342,7 +342,7 @@ static int test_allocator_call_heap_objects(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {assign_one, assign_two};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     const cg_pt_node_t *node_p = var_node(solution, var_p);
     const cg_pt_node_t *node_q = var_node(solution, var_q);
@@ -384,7 +384,7 @@ static int test_unknown_expression_and_null(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {stmt_one, stmt_two};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     CG_TEST_ASSERT(runner, solution->constraint_count == 1);
     const cg_pt_node_t *node_p = var_node(solution, var_p);
@@ -418,7 +418,7 @@ static int test_unknown_store_value(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {stmt_one, stmt_two};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_a = object_of(solution, var_a);
     CG_TEST_ASSERT(runner, object_a != CG_PT_NO_INDEX);
@@ -455,7 +455,7 @@ static int test_decl_initializer_and_params(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {decl_q, decl_n};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 4)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     /* Only the pointer initializer produces a constraint; `n = 5` is skipped. */
     CG_TEST_ASSERT(runner, solution->constraint_count == 1);
@@ -504,7 +504,7 @@ static int test_loop_and_flow_insensitivity(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[3] = {loop, load_stmt, store_stmt};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_a = object_of(solution, var_a);
     size_t object_b = object_of(solution, var_b);
@@ -544,7 +544,7 @@ static int test_cast_and_pointer_arithmetic(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {stmt_one, stmt_two};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_a = object_of(solution, var_a);
     const cg_pt_node_t *node_p = var_node(solution, var_p);
@@ -618,7 +618,7 @@ static int test_field_and_index_forms(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[6] = {stmt_one, stmt_two, stmt_three, stmt_four, stmt_five, stmt_six};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 6, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_a = object_of(solution, var_a);
     size_t object_b = object_of(solution, var_b);
@@ -663,7 +663,7 @@ static int test_unresolvable_store_target(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[1] = {stmt};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 1, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     /* No constraint, but `&a` still registers a's stack object. */
     CG_TEST_ASSERT(runner, solution->constraint_count == 0);
@@ -735,7 +735,7 @@ static int test_field_sensitivity_distinct_fields(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[5] = {stmt_one, stmt_two, stmt_three, stmt_four, stmt_five};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 5, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_s = object_of(solution, var_s);
     size_t object_a = object_of(solution, var_a);
@@ -791,7 +791,7 @@ static int test_direct_struct_field(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {stmt_one, stmt_two};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_s = object_of(solution, var_s);
     size_t object_a = object_of(solution, var_a);
@@ -847,7 +847,7 @@ static int test_field_address_of(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[3] = {stmt_one, stmt_two, stmt_three};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_s = object_of(solution, var_s);
     size_t object_a = object_of(solution, var_a);
@@ -910,7 +910,7 @@ static int test_nested_field_coarse_fallback(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[2] = {stmt_one, stmt_two};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 2, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     size_t object_o = object_of(solution, var_o);
     size_t object_a = object_of(solution, var_a);
@@ -965,7 +965,7 @@ static int test_field_on_unknown_object(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[3] = {stmt_one, stmt_two, stmt_three};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     const cg_pt_node_t *node_q = var_node(solution, var_q);
     CG_TEST_ASSERT(runner, node_q != NULL && node_q->point_to_count == 1);
@@ -1154,17 +1154,17 @@ static bool solutions_match(const cg_pt_solution_t *left, const cg_pt_solution_t
 static int test_determinism(cg_test_runner_t *runner) {
     cg_ir_module_t *module = NULL;
     CG_TEST_ASSERT(runner, build_sample_module(&module));
-    cg_pt_solution_t *first = cg_pt_solve(module);
+    cg_pt_solution_t *first = cg_pt_solve(module, NULL);
     CG_TEST_ASSERT(runner, first != NULL);
     /* Same module solved twice: identical results. */
-    cg_pt_solution_t *second = cg_pt_solve(module);
+    cg_pt_solution_t *second = cg_pt_solve(module, NULL);
     CG_TEST_ASSERT(runner, second != NULL);
     bool same_module_ok = solutions_match(first, second, true);
 
     /* Rebuilt equivalent module: identical structure and sets. */
     cg_ir_module_t *rebuilt = NULL;
     bool rebuilt_ok = build_sample_module(&rebuilt);
-    cg_pt_solution_t *third = rebuilt_ok ? cg_pt_solve(rebuilt) : NULL;
+    cg_pt_solution_t *third = rebuilt_ok ? cg_pt_solve(rebuilt, NULL) : NULL;
     bool rebuilt_match = third != NULL && solutions_match(first, third, false);
 
     CG_TEST_ASSERT(runner, same_module_ok);

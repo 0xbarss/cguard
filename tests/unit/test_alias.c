@@ -172,7 +172,7 @@ static int test_alias_invalid_inputs(cg_test_runner_t *runner) {
     cg_ir_variable_t *var_a = NULL;
     CG_TEST_ASSERT(runner, build_alias_fixture(&env, &func, &var_p, &var_q, &var_r, &var_a));
     CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
 
     /* NULL and foreign variables classify as unknown. */
@@ -212,7 +212,7 @@ static int test_alias_must_and_no(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[3] = {stmt_one, stmt_two, stmt_three};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     /* p and q copy the same single object: must-alias. */
     CG_TEST_ASSERT(runner, cg_alias_query(solution, var_p, var_q) == CG_ALIAS_MUST);
@@ -250,7 +250,7 @@ static int test_alias_may(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[3] = {stmt_one, stmt_two, stmt_three};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     /* Flow-insensitive copies take the source's merged set: q -> {a, b}
      * like p, so the intersecting sets report may-alias, not must-alias. */
@@ -301,7 +301,7 @@ static int test_alias_field_precision(cg_test_runner_t *runner) {
     cg_ir_stmt_t *body[3] = {stmt_one, stmt_two, stmt_three};
     CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 3)));
 
-    cg_pt_solution_t *solution = cg_pt_solve(env.module);
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     /* Different fields: non-empty disjoint slots, no-alias. */
     CG_TEST_ASSERT(runner, cg_alias_query(solution, var_q, var_r) == CG_ALIAS_NO);
@@ -348,7 +348,7 @@ static int test_alias_at_points(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, env_add_cfg(&env, other));
 
     cg_pt_flow_solution_t *solution =
-        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count);
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
     CG_TEST_ASSERT(runner, solution != NULL);
     const cg_cfg_t *cfg = env.cfgs[0];
     /* q captured a before the reassignment, r captured b after: no-alias at
@@ -365,7 +365,7 @@ static int test_alias_at_points(cg_test_runner_t *runner) {
     /* The flow-insensitive view loses the reassignment ordering: q and r
      * both copy p's merged {a, b}, so the any-point query reports
      * may-alias where the point query proved no-alias. */
-    cg_pt_solution_t *insensitive = cg_pt_solve(env.module);
+    cg_pt_solution_t *insensitive = cg_pt_solve(env.module, NULL);
     CG_TEST_ASSERT(runner, insensitive != NULL);
     CG_TEST_ASSERT(runner, cg_alias_query(insensitive, var_q, var_r) == CG_ALIAS_MAY);
     CG_TEST_ASSERT(runner, cg_alias_query(insensitive, var_p, var_q) == CG_ALIAS_MAY);

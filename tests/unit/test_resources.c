@@ -1,5 +1,7 @@
 #include "cguard/analysis.h"
 #include "cguard/cfg.h"
+#include "cguard/config.h"
+#include "cguard/contracts.h"
 #include "cguard/ir.h"
 #include "cguard/ownership.h"
 #include "test_harness.h"
@@ -203,7 +205,7 @@ static cg_ir_stmt_t *decl_stmt(res_env_t *env, cg_ir_function_t *func, const cha
 }
 
 static cg_pt_flow_solution_t *env_solve_flow(res_env_t *env) {
-    return cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count);
+    return cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count, NULL);
 }
 
 /* The heap object node of a variable's points-to set when it holds exactly
@@ -222,7 +224,7 @@ static size_t sole_heap_object(const cg_pt_flow_solution_t *solution, const cg_i
 /* --- Tests --- */
 
 static int test_invalid_input(cg_test_runner_t *runner) {
-    CG_TEST_ASSERT(runner, cg_resource_solve(NULL) == NULL);
+    CG_TEST_ASSERT(runner, cg_resource_solve(NULL, NULL) == NULL);
     cg_resource_solution_free(NULL);
     CG_TEST_ASSERT(runner, cg_resource_at(NULL, 0) == NULL);
     CG_TEST_ASSERT(runner, cg_resource_state(NULL, 0) == CG_RESOURCE_STATE_UNKNOWN);
@@ -235,7 +237,7 @@ static int test_invalid_input(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, func != NULL && env_add_cfg(&env, func));
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->converged &&
                                resources->module == env.module && resources->points_to == solution);
     /* Out-of-range identities report absence. */
@@ -262,33 +264,34 @@ static int test_primitive_recognition(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, malloc_call != NULL && calloc_call != NULL && realloc_call != NULL &&
                                free_call != NULL && other_call != NULL);
 
-    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(malloc_call, &kind) &&
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(malloc_call, &kind, NULL) &&
                                kind == CG_RESOURCE_ALLOC_MALLOC);
-    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(calloc_call, &kind) &&
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(calloc_call, &kind, NULL) &&
                                kind == CG_RESOURCE_ALLOC_CALLOC);
-    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(realloc_call, &kind) &&
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(realloc_call, &kind, NULL) &&
                                kind == CG_RESOURCE_ALLOC_REALLOC);
-    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(free_call, &kind));
-    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(other_call, &kind));
-    CG_TEST_ASSERT(runner, cg_resource_call_is_release(free_call));
-    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(malloc_call));
-    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(other_call));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(free_call, &kind, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(other_call, &kind, NULL));
+    CG_TEST_ASSERT(runner, cg_resource_call_is_release(free_call, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(malloc_call, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(other_call, NULL));
 
     /* Invalid input: NULL call, NULL kind, a non-call expression, and a
      * cast-wrapped callee (casts do not resolve). */
-    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(NULL, &kind));
-    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(malloc_call, NULL));
-    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(NULL, &kind, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(malloc_call, NULL, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(NULL, NULL));
     cg_ir_expr_t *var_only = var_ref(&env, NULL, 8);
-    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(var_only, &kind));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(var_only, &kind, NULL));
     cg_ir_expr_t *cast_callee = cg_ir_expr_cast(
         env.module, env.ptr_type, cg_ir_expr_func_ref(env.module, "malloc", NULL, span_on_line(9)),
         span_on_line(9));
     cg_ir_expr_t *cast_call =
         cast_callee != NULL ? cg_ir_expr_call(env.module, cast_callee, args, 1, span_on_line(10))
                             : NULL;
-    CG_TEST_ASSERT(runner, cast_call != NULL && !cg_resource_call_alloc_kind(cast_call, &kind) &&
-                               !cg_resource_call_is_release(cast_call));
+    CG_TEST_ASSERT(runner, cast_call != NULL &&
+                               !cg_resource_call_alloc_kind(cast_call, &kind, NULL) &&
+                               !cg_resource_call_is_release(cast_call, NULL));
 
     env_free(&env);
     return 0;
@@ -313,19 +316,77 @@ static int test_library_model_recognition(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, strdup_call != NULL && fopen_call != NULL && fclose_call != NULL &&
                                memcpy_call != NULL && other_call != NULL);
 
-    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(strdup_call, &kind) &&
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(strdup_call, &kind, NULL) &&
                                kind == CG_RESOURCE_ALLOC_OTHER);
-    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(fopen_call, &kind) &&
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(fopen_call, &kind, NULL) &&
                                kind == CG_RESOURCE_ALLOC_OTHER);
-    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(fclose_call, &kind));
-    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(memcpy_call, &kind));
-    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(other_call, &kind));
-    CG_TEST_ASSERT(runner, cg_resource_call_is_release(fclose_call));
-    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(strdup_call));
-    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(fopen_call));
-    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(memcpy_call));
-    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(other_call));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(fclose_call, &kind, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(memcpy_call, &kind, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(other_call, &kind, NULL));
+    CG_TEST_ASSERT(runner, cg_resource_call_is_release(fclose_call, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(strdup_call, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(fopen_call, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(memcpy_call, NULL));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(other_call, NULL));
 
+    env_free(&env);
+    return 0;
+}
+
+/* A user contract registry extends the recognized set exactly like the
+ * built-in models: a user owned-return contract is an allocator of the OTHER
+ * kind, a user consumed-parameter contract is a release primitive, and a user
+ * contract replaces the built-in library model of the same name. (The fixed
+ * primitives malloc/calloc/realloc/free keep their dedicated recognition, so
+ * the override is pinned on the non-fixed strdup model.) */
+static int test_user_registry_recognition(cg_test_runner_t *runner) {
+    res_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_expr_t *args[1] = {int_const(&env, 10, 2)};
+    CG_TEST_ASSERT(runner, args[0] != NULL);
+
+    cg_config_t *config = cg_config_parse_string("[functions.my_alloc]\n"
+                                                 "return = \"owned\"\n"
+                                                 "\n"
+                                                 "[functions.my_free]\n"
+                                                 "parameters = [\n"
+                                                 "    { index = 0, behavior = \"consume\" }\n"
+                                                 "]\n"
+                                                 "\n"
+                                                 "[functions.strdup]\n"
+                                                 "return = \"borrowed\"\n",
+                                                 NULL, NULL);
+    CG_TEST_ASSERT(runner, config != NULL);
+    cg_contract_registry_t *registry =
+        config != NULL ? cg_contract_registry_from_config(config) : NULL;
+    CG_TEST_ASSERT(runner, registry != NULL);
+
+    cg_ir_expr_t *my_alloc_call = call_fn(&env, "my_alloc", args, 1, 3);
+    cg_ir_expr_t *my_free_call = call_fn(&env, "my_free", args, 1, 4);
+    cg_ir_expr_t *strdup_call = call_fn(&env, "strdup", args, 1, 5);
+    cg_ir_expr_t *other_call = call_fn(&env, "produce", args, 1, 6);
+    CG_TEST_ASSERT(runner, my_alloc_call != NULL && my_free_call != NULL && strdup_call != NULL &&
+                               other_call != NULL);
+
+    cg_resource_alloc_kind_t kind = CG_RESOURCE_ALLOC_MALLOC;
+    /* The user owned-return contract is an allocator. */
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(my_alloc_call, &kind, registry) &&
+                               kind == CG_RESOURCE_ALLOC_OTHER);
+    /* The user consumed-parameter contract is a release primitive. */
+    CG_TEST_ASSERT(runner, cg_resource_call_is_release(my_free_call, registry));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(my_alloc_call, registry));
+    /* The user contract replaces the built-in strdup model: strdup (borrowed
+     * under the registry) is no longer an allocator. */
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(strdup_call, &kind, registry));
+    /* Without the registry the built-in strdup model still applies. */
+    CG_TEST_ASSERT(runner, cg_resource_call_alloc_kind(strdup_call, &kind, NULL) &&
+                               kind == CG_RESOURCE_ALLOC_OTHER);
+    /* An uncontracted name stays unrecognized. */
+    CG_TEST_ASSERT(runner, !cg_resource_call_alloc_kind(other_call, &kind, registry));
+    CG_TEST_ASSERT(runner, !cg_resource_call_is_release(other_call, registry));
+
+    cg_contract_registry_free(registry);
+    cg_config_free(config);
     env_free(&env);
     return 0;
 }
@@ -347,7 +408,7 @@ static int test_malloc_resource(cg_test_runner_t *runner) {
 
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 1);
     const cg_resource_t *resource = cg_resource_at(resources, 0);
     CG_TEST_ASSERT(runner, resource != NULL && resource->index == 0 &&
@@ -392,7 +453,7 @@ static int test_distinct_resources(cg_test_runner_t *runner) {
 
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 2);
     const cg_resource_t *res_p = cg_resource_variable_at(resources, var_p, 0);
     const cg_resource_t *res_q = cg_resource_variable_at(resources, var_q, 0);
@@ -424,7 +485,7 @@ static int test_calloc_resource(cg_test_runner_t *runner) {
 
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner,
                    resources != NULL && resources->resource_count == 1 &&
                        cg_resource_at(resources, 0)->alloc_kind == CG_RESOURCE_ALLOC_CALLOC &&
@@ -460,7 +521,7 @@ static int test_free_releases(cg_test_runner_t *runner) {
                                solution->effects[0].kind == CG_PT_EFFECT_FREE &&
                                solution->effects[0].object == sole_heap_object(solution, var_p) &&
                                solution->effects[0].result_object == CG_PT_NO_INDEX);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 1 &&
                                cg_resource_state(resources, 0) == CG_RESOURCE_STATE_FREED);
 
@@ -495,7 +556,7 @@ static int test_free_ordering(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, solution != NULL);
     CG_TEST_ASSERT(runner,
                    solution->effect_count == 1 && solution->effects[0].kind == CG_PT_EFFECT_FREE);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 2);
     /* Resource order follows heap-object node order: the first allocation
      * was created first. */
@@ -532,7 +593,7 @@ static int test_alias_release(cg_test_runner_t *runner) {
 
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 1 &&
                                cg_resource_state(resources, 0) == CG_RESOURCE_STATE_FREED);
     /* Both the original and the alias map to the released resource. */
@@ -566,7 +627,7 @@ static int test_free_null_noop(cg_test_runner_t *runner) {
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
     CG_TEST_ASSERT(runner, solution->effect_count == 0);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 1 &&
                                cg_resource_state(resources, 0) == CG_RESOURCE_STATE_OWNED);
 
@@ -603,7 +664,7 @@ static int test_free_non_resource(cg_test_runner_t *runner) {
     /* The free names the stack object of x — not a resource. */
     CG_TEST_ASSERT(runner,
                    solution->effect_count == 1 && solution->effects[0].kind == CG_PT_EFFECT_FREE);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 1 &&
                                cg_resource_state(resources, 0) == CG_RESOURCE_STATE_OWNED &&
                                cg_resource_variable_count(resources, var_p) == 1);
@@ -644,7 +705,7 @@ static int test_unknown_release(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, solution != NULL);
     /* The unresolved release produces no effect at all. */
     CG_TEST_ASSERT(runner, solution->effect_count == 0);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 1 &&
                                cg_resource_state(resources, 0) == CG_RESOURCE_STATE_OWNED &&
                                cg_resource_variable_count(resources, var_p) == 0 &&
@@ -689,7 +750,7 @@ static int test_realloc_replaces(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, solution->effect_count == 1 &&
                                solution->effects[0].kind == CG_PT_EFFECT_REPLACE &&
                                solution->effects[0].result_object != CG_PT_NO_INDEX);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 2);
     CG_TEST_ASSERT(runner,
                    cg_resource_at(resources, 0)->alloc_kind == CG_RESOURCE_ALLOC_MALLOC &&
@@ -736,7 +797,7 @@ static int test_realloc_then_free(cg_test_runner_t *runner) {
 
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 2 &&
                                cg_resource_state(resources, 0) == CG_RESOURCE_STATE_MOVED &&
                                cg_resource_state(resources, 1) == CG_RESOURCE_STATE_FREED);
@@ -775,7 +836,7 @@ static int test_variable_mapping(cg_test_runner_t *runner) {
 
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 2);
     CG_TEST_ASSERT(runner, cg_resource_variable_count(resources, var_p) == 1 &&
                                cg_resource_variable_count(resources, var_q) == 1 &&
@@ -828,7 +889,7 @@ static int test_load_flow(cg_test_runner_t *runner) {
 
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 1 &&
                                cg_resource_variable_count(resources, var_p) == 1 &&
                                cg_resource_variable_count(resources, var_q) == 1 &&
@@ -870,7 +931,7 @@ static int test_loop_may_free(cg_test_runner_t *runner) {
 
     cg_pt_flow_solution_t *solution = env_solve_flow(&env);
     CG_TEST_ASSERT(runner, solution != NULL);
-    cg_resource_solution_t *resources = cg_resource_solve(solution);
+    cg_resource_solution_t *resources = cg_resource_solve(solution, NULL);
     CG_TEST_ASSERT(runner, resources != NULL && resources->resource_count == 1 &&
                                cg_resource_state(resources, 0) == CG_RESOURCE_STATE_FREED);
 
@@ -963,12 +1024,12 @@ static int test_determinism(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, build_determinism_module(&module_two, &cfg_two));
     const cg_cfg_t *cfgs_one[1] = {cfg_one};
     const cg_cfg_t *cfgs_two[1] = {cfg_two};
-    cg_pt_flow_solution_t *first = cg_pt_solve_flow(module_one, cfgs_one, 1);
-    cg_pt_flow_solution_t *second = cg_pt_solve_flow(module_two, cfgs_two, 1);
+    cg_pt_flow_solution_t *first = cg_pt_solve_flow(module_one, cfgs_one, 1, NULL);
+    cg_pt_flow_solution_t *second = cg_pt_solve_flow(module_two, cfgs_two, 1, NULL);
     CG_TEST_ASSERT(runner, first != NULL && second != NULL && first->effect_count == 2);
 
-    cg_resource_solution_t *resources_one = cg_resource_solve(first);
-    cg_resource_solution_t *resources_two = cg_resource_solve(second);
+    cg_resource_solution_t *resources_one = cg_resource_solve(first, NULL);
+    cg_resource_solution_t *resources_two = cg_resource_solve(second, NULL);
     bool same = resources_one != NULL && resources_two != NULL &&
                 resources_one->resource_count == resources_two->resource_count &&
                 resources_one->resource_count == 2;
@@ -1006,6 +1067,7 @@ int main(void) {
     CG_TEST_RUN(&runner, test_invalid_input);
     CG_TEST_RUN(&runner, test_primitive_recognition);
     CG_TEST_RUN(&runner, test_library_model_recognition);
+    CG_TEST_RUN(&runner, test_user_registry_recognition);
     CG_TEST_RUN(&runner, test_malloc_resource);
     CG_TEST_RUN(&runner, test_distinct_resources);
     CG_TEST_RUN(&runner, test_calloc_resource);

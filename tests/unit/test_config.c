@@ -538,6 +538,56 @@ static int test_file_loader(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* --- Contract registry from the document --- */
+
+static int test_registry_from_config(cg_test_runner_t *runner) {
+    /* A NULL document yields no registry. */
+    CG_TEST_ASSERT(runner, cg_contract_registry_from_config(NULL) == NULL);
+
+    cg_config_t *config = parse_required_ok(runner, "[functions.release_buffer]\n"
+                                                    "parameters = [\n"
+                                                    "    { index = 0, behavior = \"consume\" }\n"
+                                                    "]\n"
+                                                    "\n"
+                                                    "[functions.create_buffer]\n"
+                                                    "return = \"owned\"\n");
+    if (config == NULL) {
+        return 1;
+    }
+    cg_contract_registry_t *registry = cg_contract_registry_from_config(config);
+    CG_TEST_ASSERT(runner, registry != NULL);
+    if (registry == NULL) {
+        cg_config_free(config);
+        return 1;
+    }
+    /* The entries keep the document order. */
+    CG_TEST_ASSERT(runner, registry->count == 2);
+    CG_TEST_ASSERT(runner, strcmp(registry->contracts[0].name, "release_buffer") == 0);
+    CG_TEST_ASSERT(runner, !registry->contracts[0].has_return);
+    CG_TEST_ASSERT(runner, registry->contracts[0].parameter_count == 1);
+    CG_TEST_ASSERT(runner, registry->contracts[0].parameters[0].index == 0);
+    CG_TEST_ASSERT(runner,
+                   registry->contracts[0].parameters[0].behavior == CG_CONTRACT_PARAM_CONSUME);
+    CG_TEST_ASSERT(runner, strcmp(registry->contracts[1].name, "create_buffer") == 0);
+    CG_TEST_ASSERT(runner, registry->contracts[1].has_return);
+    CG_TEST_ASSERT(runner, registry->contracts[1].return_behavior == CG_CONTRACT_RETURN_OWNED);
+    CG_TEST_ASSERT(runner, registry->contracts[1].parameter_count == 0);
+    cg_contract_registry_free(registry);
+    cg_config_free(config);
+
+    /* An empty document yields an empty (non-NULL) registry. */
+    config = parse_required_ok(runner, "# nothing here\n");
+    if (config == NULL) {
+        return 1;
+    }
+    registry = cg_contract_registry_from_config(config);
+    CG_TEST_ASSERT(runner, registry != NULL);
+    CG_TEST_ASSERT(runner, registry != NULL && registry->count == 0);
+    cg_contract_registry_free(registry);
+    cg_config_free(config);
+    return 0;
+}
+
 int main(void) {
     cg_test_runner_t runner = {0, 0, 0};
 
@@ -559,6 +609,7 @@ int main(void) {
     CG_TEST_RUN(&runner, test_nested_recovery_cascades);
     CG_TEST_RUN(&runner, test_issue_accumulation);
     CG_TEST_RUN(&runner, test_file_loader);
+    CG_TEST_RUN(&runner, test_registry_from_config);
 
     (void)printf("unit_config: %d/%d passed\n", runner.passed, runner.total);
     return runner.failed == 0 ? 0 : 1;

@@ -3,6 +3,7 @@
 
 #include "cguard/analysis.h"
 #include "cguard/cfg.h"
+#include "cguard/contracts.h"
 #include "cguard/ir.h"
 
 #include <stdbool.h>
@@ -53,21 +54,25 @@ typedef enum cg_resource_alloc_kind {
 
 /*
  * Recognizes `call` as one of the modeled allocation primitives: the fixed
- * primitives first, then the built-in contract models with an owned return.
- * Recognition requires a plain function-reference callee (casts and function
- * pointers do not resolve); the match is on the exact function name. Returns
- * true and writes the kind when `call` is a recognized allocation; false
- * otherwise (including invalid input).
+ * primitives first, then a contract model with an owned return (a user
+ * contract from `contracts` first, then the built-in models). Recognition
+ * requires a plain function-reference callee (casts and function pointers do
+ * not resolve); the match is on the exact function name. `contracts` may be
+ * NULL, which consults the built-in models alone. Returns true and writes
+ * the kind when `call` is a recognized allocation; false otherwise (including
+ * invalid input).
  */
-bool cg_resource_call_alloc_kind(const cg_ir_expr_t *call, cg_resource_alloc_kind_t *kind);
+bool cg_resource_call_alloc_kind(const cg_ir_expr_t *call, cg_resource_alloc_kind_t *kind,
+                                 const cg_contract_registry_t *contracts);
 
 /*
  * True when `call` is a modeled release primitive: the fixed `free`, or a
- * built-in contract model with a consumed parameter (the callee takes
- * ownership of the argument, releasing the caller's resource). Same
- * recognition rules as cg_resource_call_alloc_kind.
+ * contract model with a consumed parameter (a user contract from `contracts`
+ * first, then the built-in models) — the callee takes ownership of the
+ * argument, releasing the caller's resource. Same recognition rules as
+ * cg_resource_call_alloc_kind (`contracts` may be NULL).
  */
-bool cg_resource_call_is_release(const cg_ir_expr_t *call);
+bool cg_resource_call_is_release(const cg_ir_expr_t *call, const cg_contract_registry_t *contracts);
 
 /* --- Ownership states --- */
 
@@ -165,11 +170,15 @@ typedef struct cg_resource_solution {
 /*
  * Builds the resource model over `points_to`: one resource per modeled heap
  * object (allocator call in value position), with lifecycle states resolved
- * from the solution's free/realloc effects.
+ * from the solution's free/realloc effects. `contracts` is the user contract
+ * registry the allocation kinds are re-recognized under — it must be the same
+ * registry `points_to` was solved with (NULL consults the built-in models
+ * alone); a mismatch would misclassify the contract-registered allocators.
  *
  * Returns NULL when `points_to` is NULL or memory allocation fails.
  */
-cg_resource_solution_t *cg_resource_solve(const cg_pt_flow_solution_t *points_to);
+cg_resource_solution_t *cg_resource_solve(const cg_pt_flow_solution_t *points_to,
+                                          const cg_contract_registry_t *contracts);
 
 /* Releases solution-owned storage; the module, CFGs, and points-to solution
  * stay owned by their creators. */

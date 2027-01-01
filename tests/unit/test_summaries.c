@@ -1,5 +1,7 @@
 #include "cguard/analysis.h"
 #include "cguard/cfg.h"
+#include "cguard/config.h"
+#include "cguard/contracts.h"
 #include "cguard/diagnostic.h"
 #include "cguard/escape.h"
 #include "cguard/ir.h"
@@ -45,6 +47,9 @@ typedef struct sum_env {
     cg_resource_solution_t *resources;
     cg_own_solution_t *ownership;
     cg_sum_solution_t *summaries;
+    /* Borrowed user contract registry env_solve threads through the chain
+     * (NULL = built-in models alone); owned by the test, not by the env. */
+    const cg_contract_registry_t *contracts;
 } sum_env_t;
 
 static cg_ir_span_t span_on_line(unsigned int line) {
@@ -108,11 +113,12 @@ static void env_free(sum_env_t *env) {
 /* Builds the analysis chain over the current functions: flow points-to,
  * resources, ownership, summaries. */
 static bool env_solve(sum_env_t *env) {
-    env->points_to = cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count);
+    env->points_to =
+        cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count, env->contracts);
     if (env->points_to == NULL) {
         return false;
     }
-    env->resources = cg_resource_solve(env->points_to);
+    env->resources = cg_resource_solve(env->points_to, env->contracts);
     if (env->resources == NULL) {
         return false;
     }
@@ -120,7 +126,8 @@ static bool env_solve(sum_env_t *env) {
     if (env->ownership == NULL) {
         return false;
     }
-    env->summaries = cg_sum_solve(env->module, env_cfg_view(env), env->cfg_count, env->resources);
+    env->summaries = cg_sum_solve(env->module, env_cfg_view(env), env->cfg_count, env->resources,
+                                  env->contracts);
     return env->summaries != NULL;
 }
 
@@ -278,16 +285,18 @@ static int test_invalid_input(cg_test_runner_t *runner) {
         env_free(&env);
         return 1;
     }
+    CG_TEST_ASSERT(
+        runner, cg_sum_solve(NULL, env_cfg_view(&env), env.cfg_count, env.resources, NULL) == NULL);
     CG_TEST_ASSERT(runner,
-                   cg_sum_solve(NULL, env_cfg_view(&env), env.cfg_count, env.resources) == NULL);
-    CG_TEST_ASSERT(runner, cg_sum_solve(env.module, NULL, env.cfg_count, env.resources) == NULL);
+                   cg_sum_solve(env.module, NULL, env.cfg_count, env.resources, NULL) == NULL);
     CG_TEST_ASSERT(runner,
-                   cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, NULL) == NULL);
+                   cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, NULL, NULL) == NULL);
     /* A cfg_count mismatching the module function count is rejected. */
-    CG_TEST_ASSERT(runner, cg_sum_solve(env.module, env_cfg_view(&env), 1, env.resources) == NULL);
+    CG_TEST_ASSERT(runner,
+                   cg_sum_solve(env.module, env_cfg_view(&env), 1, env.resources, NULL) == NULL);
     /* Swapped CFG order: each CFG belongs to the other index's function. */
     const cg_cfg_t *const swapped[2] = {env.cfgs[1], env.cfgs[0]};
-    CG_TEST_ASSERT(runner, cg_sum_solve(env.module, swapped, 2, env.resources) == NULL);
+    CG_TEST_ASSERT(runner, cg_sum_solve(env.module, swapped, 2, env.resources, NULL) == NULL);
     env_free(&env);
     /* An empty module with a valid resource solution yields an empty
      * solution. */
@@ -295,19 +304,19 @@ static int test_invalid_input(cg_test_runner_t *runner) {
     if (!env_init(&empty)) {
         return 1;
     }
-    empty.points_to = cg_pt_solve_flow(empty.module, NULL, 0);
+    empty.points_to = cg_pt_solve_flow(empty.module, NULL, 0, NULL);
     CG_TEST_ASSERT(runner, empty.points_to != NULL);
     if (empty.points_to == NULL) {
         env_free(&empty);
         return 1;
     }
-    empty.resources = cg_resource_solve(empty.points_to);
+    empty.resources = cg_resource_solve(empty.points_to, NULL);
     CG_TEST_ASSERT(runner, empty.resources != NULL);
     if (empty.resources == NULL) {
         env_free(&empty);
         return 1;
     }
-    cg_sum_solution_t *none = cg_sum_solve(empty.module, NULL, 0, empty.resources);
+    cg_sum_solution_t *none = cg_sum_solve(empty.module, NULL, 0, empty.resources, NULL);
     CG_TEST_ASSERT(runner, none != NULL && none->converged && none->summary_count == 0);
     cg_sum_solution_free(none);
     env_free(&empty);
@@ -846,6 +855,132 @@ static int test_fclose_releases_param(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* Builds a registry from a configuration document; the document is freed
+ * before the registry is returned (the registry owns its copies). */
+static cg_contract_registry_t *registry_from_text(const char *text) {
+    cg_config_t *config = cg_config_parse_string(text, NULL, NULL);
+    if (config == NULL) {
+        return NULL;
+    }
+    cg_contract_registry_t *registry = cg_contract_registry_from_config(config);
+    cg_config_free(config);
+    return registry;
+}
+
+/* void *make_thing(void) { void *p = my_alloc(); return p; } — a user
+ * contract with an owned return makes the my_alloc result carry a resource,
+ * so the return is owned through it (the user contract applies exactly like
+ * the built-in models). */
+static int test_user_allocator_owned_return(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    cg_contract_registry_t *registry =
+        registry_from_text("[functions.my_alloc]\nreturn = \"owned\"\n");
+    if (registry == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    env.contracts = registry;
+    cg_ir_function_t *func = add_function(&env, "make_thing", true);
+    cg_ir_variable_t *local_p = add_local(&env, func, "p", env.ptr_type, 3);
+    cg_ir_expr_t *alloc_args[1] = {int_const(&env, 4, 4)};
+    cg_ir_expr_t *alloc_call = call_fn(&env, "my_alloc", alloc_args, 1, 4);
+    cg_ir_stmt_t *alloc_assign =
+        alloc_call != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_p, 4), alloc_call, span_on_line(4))
+            : NULL;
+    cg_ir_stmt_t *return_p = return_stmt(&env, var_ref(&env, local_p, 5), 5);
+    CG_TEST_ASSERT(runner, func != NULL && local_p != NULL && alloc_call != NULL &&
+                               alloc_assign != NULL && return_p != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc_assign, return_p};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        cg_contract_registry_free(registry);
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_returns_owned(env.summaries, 0));
+    CG_TEST_ASSERT(runner, cg_sum_return_count(env.summaries, 0) >= 1);
+    cg_contract_registry_free(registry);
+    env_free(&env);
+    return 0;
+}
+
+/* void drop_it(void *p) { my_free(p); } — a user contract with a consumed
+ * parameter makes the my_free call a release primitive: the parameter is
+ * released through it. */
+static int test_user_release_consumes_param(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    cg_contract_registry_t *registry = registry_from_text(
+        "[functions.my_free]\nparameters = [\n{ index = 0, behavior = \"consume\" }\n]\n");
+    if (registry == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    env.contracts = registry;
+    cg_ir_function_t *func = add_function(&env, "drop_it", true);
+    cg_ir_variable_t *param_p = add_param(&env, func, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *free_stmt_node = call_stmt(&env, "my_free", var_ref(&env, param_p, 4), 4);
+    CG_TEST_ASSERT(runner, func != NULL && param_p != NULL && free_stmt_node != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {free_stmt_node};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        cg_contract_registry_free(registry);
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_param_releases(env.summaries, 0, 0));
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 0) == 0);
+    cg_contract_registry_free(registry);
+    env_free(&env);
+    return 0;
+}
+
+/* void copy_thing(void) { void *p = malloc(4); my_copy(p, p, 4); } — a user
+ * contract with borrowed parameters keeps the my_copy call from recording
+ * uncertainty and from escaping the function's own resource. */
+static int test_user_borrow_no_escape(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    cg_contract_registry_t *registry = registry_from_text(
+        "[functions.my_copy]\nparameters = [\n{ index = 0, behavior = \"borrow\" },\n"
+        "{ index = 1, behavior = \"borrow\" }\n]\n");
+    if (registry == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    env.contracts = registry;
+    cg_ir_function_t *func = add_function(&env, "copy_thing", true);
+    cg_ir_variable_t *local_p = add_local(&env, func, "p", env.ptr_type, 3);
+    cg_ir_stmt_t *alloc = alloc_assign(&env, local_p, 4);
+    cg_ir_expr_t *args[3] = {
+        var_ref(&env, local_p, 5),
+        var_ref(&env, local_p, 5),
+        int_const(&env, 4, 5),
+    };
+    cg_ir_expr_t *copy_call = call_fn(&env, "my_copy", args, 3, 5);
+    cg_ir_stmt_t *copy_stmt =
+        copy_call != NULL ? cg_ir_stmt_expr(env.module, copy_call, span_on_line(5)) : NULL;
+    CG_TEST_ASSERT(runner, func != NULL && local_p != NULL && alloc != NULL && copy_call != NULL &&
+                               copy_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc, copy_stmt};
+    if (!finish_function(&env, func, body_stmts, 2, 3) || !env_solve(&env)) {
+        cg_contract_registry_free(registry);
+        env_free(&env);
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 0);
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 0) == 0);
+    cg_contract_registry_free(registry);
+    env_free(&env);
+    return 0;
+}
+
 /* --- A recursive function reaches the summary fixed point: the recursive
  * call site forwards once the body-local free is known --- */
 
@@ -1266,7 +1401,7 @@ static int test_mutual_recursion(cg_test_runner_t *runner) {
                    has_param_evidence(env.summaries, 1, 0, CG_SUM_EVIDENCE_FORWARDED, 0, 8));
     /* The iteration is deterministic across solves. */
     cg_sum_solution_t *second =
-        cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, env.resources);
+        cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, env.resources, NULL);
     CG_TEST_ASSERT(runner, second != NULL);
     if (second == NULL) {
         env_free(&env);
@@ -1306,7 +1441,7 @@ static int test_determinism(cg_test_runner_t *runner) {
         return 1;
     }
     cg_sum_solution_t *second =
-        cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, env.resources);
+        cg_sum_solve(env.module, env_cfg_view(&env), env.cfg_count, env.resources, NULL);
     CG_TEST_ASSERT(runner, second != NULL);
     if (second == NULL) {
         env_free(&env);
@@ -1562,6 +1697,9 @@ int main(void) {
     CG_TEST_RUN(&runner, test_strdup_owned_return);
     CG_TEST_RUN(&runner, test_memcpy_borrow_no_escape);
     CG_TEST_RUN(&runner, test_fclose_releases_param);
+    CG_TEST_RUN(&runner, test_user_allocator_owned_return);
+    CG_TEST_RUN(&runner, test_user_release_consumes_param);
+    CG_TEST_RUN(&runner, test_user_borrow_no_escape);
     CG_TEST_RUN(&runner, test_mutual_recursion);
     CG_TEST_RUN(&runner, test_determinism);
     CG_TEST_RUN(&runner, test_scan_suppression);

@@ -1,6 +1,7 @@
 #include "cguard/contracts.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -54,4 +55,35 @@ const cg_contract_t *cg_contract_find_builtin(const char *name) {
         }
     }
     return NULL;
+}
+
+const cg_contract_t *cg_contract_find(const cg_contract_registry_t *registry, const char *name) {
+    if (name == NULL) {
+        return NULL;
+    }
+    if (registry != NULL) {
+        for (size_t idx = 0; idx < registry->count; idx++) {
+            if (registry->contracts[idx].name != NULL &&
+                strcmp(registry->contracts[idx].name, name) == 0) {
+                return &registry->contracts[idx];
+            }
+        }
+    }
+    return cg_contract_find_builtin(name);
+}
+
+void cg_contract_registry_free(cg_contract_registry_t *registry) {
+    if (registry == NULL) {
+        return;
+    }
+    if (registry->contracts != NULL) {
+        for (size_t idx = 0; idx < registry->count; idx++) {
+            free((void *)registry->contracts[idx].name);
+            free((void *)registry->contracts[idx].parameters);
+        }
+        free(registry->contracts);
+    }
+    registry->contracts = NULL;
+    registry->count = 0;
+    free(registry);
 }

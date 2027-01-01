@@ -2,6 +2,7 @@
 
 #include "points_to_internal.h"
 
+#include "cguard/contracts.h"
 #include "cguard/ir.h"
 
 #include <stdlib.h>
@@ -478,7 +479,8 @@ static void cg_pt_free_solver(cg_pt_solver_t *solver) {
 
 /* --- Public API --- */
 
-cg_pt_solution_t *cg_pt_solve(const cg_ir_module_t *module) {
+cg_pt_solution_t *cg_pt_solve(const cg_ir_module_t *module,
+                              const cg_contract_registry_t *contracts) {
     if (module == NULL) {
         return NULL;
     }
@@ -492,6 +494,7 @@ cg_pt_solution_t *cg_pt_solve(const cg_ir_module_t *module) {
     memset(&builder, 0, sizeof(builder));
     builder.solution = solution;
     builder.unknown_object = CG_PT_NO_INDEX;
+    builder.contracts = contracts;
 
     bool built = true;
     size_t function_count = cg_ir_module_function_count(module);

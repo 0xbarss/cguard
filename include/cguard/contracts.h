@@ -86,4 +86,37 @@ typedef struct cg_contract {
  */
 const cg_contract_t *cg_contract_find_builtin(const char *name);
 
+/* --- User-defined contract registry --- */
+
+/*
+ * A contract registry: the user-defined contracts loaded from a
+ * configuration document, overlaid on the built-in models. A lookup
+ * (cg_contract_find) consults the user contracts first — a user contract
+ * replaces the built-in model of the same name — and then the built-in
+ * table; a NULL registry behaves like the built-in models alone.
+ *
+ * The registry owns its storage: every contract's name and parameter array
+ * are owned copies, so the configuration document can be freed independently
+ * of the registry (cg_contract_registry_free releases everything). The
+ * registry is built by cg_contract_registry_from_config (cguard/config.h).
+ */
+typedef struct cg_contract_registry {
+    /* Owned user contracts, in configuration order. Each entry's name and
+     * parameter array are owned copies. */
+    cg_contract_t *contracts;
+    size_t count;
+} cg_contract_registry_t;
+
+/*
+ * The contract for `name`: a user contract from `registry` when one is
+ * registered under that exact name, otherwise the built-in model for the
+ * name, otherwise NULL (NULL `name` included). A NULL registry consults the
+ * built-in models alone.
+ */
+const cg_contract_t *cg_contract_find(const cg_contract_registry_t *registry, const char *name);
+
+/* Releases registry-owned storage (each contract's name and parameter array,
+ * then the array and the registry itself); a NULL registry is ignored. */
+void cg_contract_registry_free(cg_contract_registry_t *registry);
+
 #endif /* CGUARD_CONTRACTS_H */

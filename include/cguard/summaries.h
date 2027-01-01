@@ -2,6 +2,7 @@
 #define CGUARD_SUMMARIES_H
 
 #include "cguard/cfg.h"
+#include "cguard/contracts.h"
 #include "cguard/escape.h"
 #include "cguard/ir.h"
 #include "cguard/ownership.h"
@@ -102,8 +103,12 @@
  *    makes the call an allocation primitive, a consumed parameter a release
  *    primitive, and borrowed parameters keep the call from escaping or
  *    consuming the arguments passed there); every other external call records
- *    the uncertainty and escapes its pointer arguments. User-defined library
- *    models are a configuration concern the analysis does not read yet.
+ *    the uncertainty and escapes its pointer arguments. User contracts loaded
+ *    from configuration extend these models (a user contract replaces the
+ *    built-in model of the same name); a contract for a name the module also
+ *    defines with a body still applies by name at the call site while the
+ *    body's own facts coexist, and the contract-validation pass reports
+ *    contradictions (cguard/contract_validation.h).
  *  - Assignments from expressions the analysis does not classify (arbitrary
  *    calls, dereference loads, binary operations) give the target no sources;
  *    an unclassifiable value simply holds no tracked source.
@@ -297,12 +302,17 @@ typedef struct cg_sum_solution {
  * iterated to the least fixed point (a changed summary re-analyzes its
  * in-component callers).
  *
+ * `contracts` is the user contract registry the allocator/release recognizers
+ * and the external-call contract lookups are consulted under (NULL consults
+ * the built-in models alone); it is borrowed and must outlive the solution.
+ *
  * Returns NULL when arguments are invalid (`module` or `resources` NULL,
  * `cfg_count` mismatching the module function count, a CFG not belonging to
  * its function, or a function with duplicate CFGs) or memory allocation fails.
  */
 cg_sum_solution_t *cg_sum_solve(const cg_ir_module_t *module, const cg_cfg_t *const *cfgs,
-                                size_t cfg_count, const cg_resource_solution_t *resources);
+                                size_t cfg_count, const cg_resource_solution_t *resources,
+                                const cg_contract_registry_t *contracts);
 
 /* Releases solution-owned storage; the module, CFGs, and resource solution
  * stay owned by their creators. */

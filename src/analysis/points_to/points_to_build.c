@@ -629,7 +629,7 @@ static bool cg_pt_classify_value(cg_pt_scan_t *scan, const cg_ir_expr_t *expr,
          * other calls are unclassifiable. The kind itself belongs to the
          * resource model, which reads it back from the call. */
         cg_resource_alloc_kind_t kind = CG_RESOURCE_ALLOC_MALLOC;
-        if (!cg_resource_call_alloc_kind(expr, &kind)) {
+        if (!cg_resource_call_alloc_kind(expr, &kind, scan->builder->contracts)) {
             return cg_pt_source_unknown(scan, out);
         }
         size_t object = cg_pt_heap_object(scan, expr);
@@ -658,8 +658,8 @@ bool cg_pt_record_event(cg_pt_scan_t *scan, const cg_ir_expr_t *call) {
         }
     }
     cg_resource_alloc_kind_t kind = CG_RESOURCE_ALLOC_MALLOC;
-    bool is_alloc = cg_resource_call_alloc_kind(call, &kind);
-    bool is_release = cg_resource_call_is_release(call);
+    bool is_alloc = cg_resource_call_alloc_kind(call, &kind, scan->builder->contracts);
+    bool is_release = cg_resource_call_is_release(call, scan->builder->contracts);
     if (!is_release && !(is_alloc && kind == CG_RESOURCE_ALLOC_REALLOC)) {
         return true;
     }

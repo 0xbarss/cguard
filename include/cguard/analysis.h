@@ -2,6 +2,7 @@
 #define CGUARD_ANALYSIS_H
 
 #include "cguard/cfg.h"
+#include "cguard/contracts.h"
 #include "cguard/ir.h"
 
 #include <stdbool.h>
@@ -388,9 +389,14 @@ typedef struct cg_pt_solution {
  *  - Uninitialized/indeterminate pointer values start empty rather than
  *    unknown (same boundary as parameters above).
  *
+ * `contracts` is the user contract registry recognized allocator/release
+ * calls are consulted under (NULL consults the built-in models alone); it is
+ * borrowed and must outlive the solution.
+ *
  * Returns NULL when `module` is NULL or memory allocation fails.
  */
-cg_pt_solution_t *cg_pt_solve(const cg_ir_module_t *module);
+cg_pt_solution_t *cg_pt_solve(const cg_ir_module_t *module,
+                              const cg_contract_registry_t *contracts);
 
 /* Releases solution-owned storage; the module stays owned by its creator. */
 void cg_pt_solution_free(cg_pt_solution_t *solution);
@@ -501,7 +507,9 @@ typedef struct cg_pt_effect {
  * `cfg_count` must equal the module function count. Every non-NULL CFG must
  * be built from the function at the same index, and no function may appear
  * twice. CFGs are borrowed; the caller keeps them alive until the solution
- * is freed.
+ * is freed. `contracts` is the user contract registry recognized
+ * allocator/release calls are consulted under (NULL consults the built-in
+ * models alone); it is borrowed and must outlive the solution.
  *
  * Returns NULL when arguments are invalid or memory allocation fails.
  */
@@ -541,7 +549,7 @@ typedef struct cg_pt_flow_solution {
 } cg_pt_flow_solution_t;
 
 cg_pt_flow_solution_t *cg_pt_solve_flow(const cg_ir_module_t *module, const cg_cfg_t *const *cfgs,
-                                        size_t cfg_count);
+                                        size_t cfg_count, const cg_contract_registry_t *contracts);
 
 /* Releases solution-owned storage; the module and CFGs stay owned elsewhere. */
 void cg_pt_flow_solution_free(cg_pt_flow_solution_t *solution);

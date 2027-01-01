@@ -3,6 +3,7 @@
 #include "points_to_internal.h"
 
 #include "cguard/cfg.h"
+#include "cguard/contracts.h"
 #include "cguard/ir.h"
 
 #include <stdint.h>
@@ -1001,7 +1002,7 @@ static bool cg_pt_flow_prepare(cg_pt_flow_solver_t *solver) {
 /* --- Public API --- */
 
 cg_pt_flow_solution_t *cg_pt_solve_flow(const cg_ir_module_t *module, const cg_cfg_t *const *cfgs,
-                                        size_t cfg_count) {
+                                        size_t cfg_count, const cg_contract_registry_t *contracts) {
     if (module == NULL) {
         return NULL;
     }
@@ -1030,6 +1031,7 @@ cg_pt_flow_solution_t *cg_pt_solve_flow(const cg_ir_module_t *module, const cg_c
     memset(&builder, 0, sizeof(builder));
     builder.solution = &solution->base;
     builder.unknown_object = CG_PT_NO_INDEX;
+    builder.contracts = contracts;
 
     cg_pt_flow_solver_t solver;
     memset(&solver, 0, sizeof(solver));

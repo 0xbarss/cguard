@@ -47,7 +47,8 @@ static const char *cg_resource_call_name(const cg_ir_expr_t *call) {
     return callee != NULL ? callee->as.func_ref.func_name : NULL;
 }
 
-bool cg_resource_call_alloc_kind(const cg_ir_expr_t *call, cg_resource_alloc_kind_t *kind) {
+bool cg_resource_call_alloc_kind(const cg_ir_expr_t *call, cg_resource_alloc_kind_t *kind,
+                                 const cg_contract_registry_t *contracts) {
     if (kind == NULL) {
         return false;
     }
@@ -69,7 +70,7 @@ bool cg_resource_call_alloc_kind(const cg_ir_expr_t *call, cg_resource_alloc_kin
     }
     /* Library models extend the recognized set: a contract whose return is
      * owned makes the call an allocation primitive. */
-    const cg_contract_t *contract = cg_contract_find_builtin(name);
+    const cg_contract_t *contract = cg_contract_find(contracts, name);
     if (contract != NULL && contract->has_return &&
         contract->return_behavior == CG_CONTRACT_RETURN_OWNED) {
         *kind = CG_RESOURCE_ALLOC_OTHER;
@@ -78,7 +79,8 @@ bool cg_resource_call_alloc_kind(const cg_ir_expr_t *call, cg_resource_alloc_kin
     return false;
 }
 
-bool cg_resource_call_is_release(const cg_ir_expr_t *call) {
+bool cg_resource_call_is_release(const cg_ir_expr_t *call,
+                                 const cg_contract_registry_t *contracts) {
     const char *name = cg_resource_call_name(call);
     if (name == NULL) {
         return false;
@@ -88,7 +90,7 @@ bool cg_resource_call_is_release(const cg_ir_expr_t *call) {
     }
     /* A library model with a consumed parameter releases its argument: the
      * callee takes ownership, so the caller's resource dies with the call. */
-    const cg_contract_t *contract = cg_contract_find_builtin(name);
+    const cg_contract_t *contract = cg_contract_find(contracts, name);
     if (contract == NULL) {
         return false;
     }
@@ -121,7 +123,8 @@ static const cg_resource_t *cg_resource_find_object(const cg_resource_solution_t
 }
 
 /* One resource per modeled heap object, in node order. */
-static bool cg_resource_collect(cg_resource_solution_t *solution) {
+static bool cg_resource_collect(cg_resource_solution_t *solution,
+                                const cg_contract_registry_t *contracts) {
     const cg_pt_solution_t *base = &solution->points_to->base;
     size_t heap_count = 0;
     for (size_t idx = 0; idx < base->node_count; idx++) {
@@ -144,7 +147,7 @@ static bool cg_resource_collect(cg_resource_solution_t *solution) {
         cg_resource_alloc_kind_t kind = CG_RESOURCE_ALLOC_MALLOC;
         /* Heap nodes exist only for recognized allocation calls, so the
          * kind lookup cannot fail here. */
-        (void)cg_resource_call_alloc_kind(node->allocation, &kind);
+        (void)cg_resource_call_alloc_kind(node->allocation, &kind, contracts);
         resource->index = solution->resource_count;
         resource->alloc_kind = kind;
         resource->state = CG_RESOURCE_STATE_OWNED;
@@ -179,7 +182,8 @@ static void cg_resource_apply_effects(cg_resource_solution_t *solution) {
     }
 }
 
-cg_resource_solution_t *cg_resource_solve(const cg_pt_flow_solution_t *points_to) {
+cg_resource_solution_t *cg_resource_solve(const cg_pt_flow_solution_t *points_to,
+                                          const cg_contract_registry_t *contracts) {
     if (points_to == NULL || points_to->base.module == NULL) {
         return NULL;
     }
@@ -189,7 +193,7 @@ cg_resource_solution_t *cg_resource_solve(const cg_pt_flow_solution_t *points_to
     }
     solution->module = points_to->base.module;
     solution->points_to = points_to;
-    if (!cg_resource_collect(solution)) {
+    if (!cg_resource_collect(solution, contracts)) {
         cg_resource_solution_free(solution);
         return NULL;
     }

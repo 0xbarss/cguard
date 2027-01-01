@@ -197,11 +197,11 @@ static void chain_free(own_chain_t *chain) {
 
 static bool chain_solve(own_env_t *env, own_chain_t *chain) {
     memset(chain, 0, sizeof(*chain));
-    chain->points_to = cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count);
+    chain->points_to = cg_pt_solve_flow(env->module, env_cfg_view(env), env->cfg_count, NULL);
     if (chain->points_to == NULL) {
         return false;
     }
-    chain->resources = cg_resource_solve(chain->points_to);
+    chain->resources = cg_resource_solve(chain->points_to, NULL);
     if (chain->resources == NULL) {
         chain_free(chain);
         return false;
@@ -1160,11 +1160,11 @@ static int test_determinism(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, build_determinism_module(&module_two, &cfg_two));
     const cg_cfg_t *cfgs_one[1] = {cfg_one};
     const cg_cfg_t *cfgs_two[1] = {cfg_two};
-    cg_pt_flow_solution_t *flow_one = cg_pt_solve_flow(module_one, cfgs_one, 1);
-    cg_pt_flow_solution_t *flow_two = cg_pt_solve_flow(module_two, cfgs_two, 1);
+    cg_pt_flow_solution_t *flow_one = cg_pt_solve_flow(module_one, cfgs_one, 1, NULL);
+    cg_pt_flow_solution_t *flow_two = cg_pt_solve_flow(module_two, cfgs_two, 1, NULL);
     CG_TEST_ASSERT(runner, flow_one != NULL && flow_two != NULL);
-    cg_resource_solution_t *res_one = cg_resource_solve(flow_one);
-    cg_resource_solution_t *res_two = cg_resource_solve(flow_two);
+    cg_resource_solution_t *res_one = cg_resource_solve(flow_one, NULL);
+    cg_resource_solution_t *res_two = cg_resource_solve(flow_two, NULL);
     CG_TEST_ASSERT(runner, res_one != NULL && res_two != NULL);
     cg_own_solution_t *own_one = cg_own_solve(res_one);
     cg_own_solution_t *own_two = cg_own_solve(res_two);
