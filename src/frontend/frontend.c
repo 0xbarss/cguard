@@ -5,6 +5,7 @@
 #include <clang-c/CXErrorCode.h>
 #include <clang-c/CXFile.h>
 #include <clang-c/CXSourceLocation.h>
+#include <clang-c/CXString.h>
 #include <clang-c/Index.h>
 
 #include <stdio.h>
@@ -20,6 +21,86 @@ typedef struct cg_visit_ctx {
     bool oom;
 } cg_visit_ctx_t;
 
+typedef struct cg_inclusion_ctx {
+    char **paths;
+    size_t count;
+    size_t capacity;
+    bool oom;
+} cg_inclusion_ctx_t;
+
+static void cg_inclusion_visitor(CXFile file, CXSourceLocation *stack, unsigned stack_len,
+                                 CXClientData data) {
+    (void)stack;
+    (void)stack_len;
+    cg_inclusion_ctx_t *ctx = (cg_inclusion_ctx_t *)data;
+    if (ctx->oom) {
+        return;
+    }
+    CXString name = clang_getFileName(file);
+    const char *name_text = clang_getCString(name);
+    if (name_text == NULL) {
+        ctx->oom = true;
+        clang_disposeString(name);
+        return;
+    }
+    char *copy = cg_frontend_dup_cstr(name_text);
+    clang_disposeString(name);
+    if (copy == NULL) {
+        ctx->oom = true;
+        return;
+    }
+    if (ctx->count == ctx->capacity) {
+        size_t next_capacity = ctx->capacity == 0 ? 16U : ctx->capacity * 2U;
+        char **resized = (char **)realloc((void *)ctx->paths, next_capacity * sizeof(char *));
+        if (resized == NULL) {
+            free(copy);
+            ctx->oom = true;
+            return;
+        }
+        ctx->paths = resized;
+        ctx->capacity = next_capacity;
+    }
+    ctx->paths[ctx->count] = copy;
+    ctx->count++;
+}
+
+static int cg_inclusion_compare(const void *lhs, const void *rhs) {
+    const char *const *left = (const char *const *)lhs;
+    const char *const *right = (const char *const *)rhs;
+    return strcmp(*left, *right);
+}
+
+/* Records the translation unit's full inclusion closure (source file,
+ * headers pulled in directly or transitively, system headers) sorted and
+ * deduplicated by path, so fingerprint consumers hash a deterministic set. */
+static bool cg_collect_inclusions(CXTranslationUnit cx_unit, cg_frontend_unit_t *out_unit) {
+    cg_inclusion_ctx_t ctx = {NULL, 0, 0, false};
+    clang_getInclusions(cx_unit, cg_inclusion_visitor, &ctx);
+    if (ctx.oom) {
+        for (size_t idx = 0; idx < ctx.count; ++idx) {
+            free(ctx.paths[idx]);
+        }
+        free((void *)ctx.paths);
+        return false;
+    }
+    if (ctx.count > 1) {
+        qsort((void *)ctx.paths, ctx.count, sizeof(char *), cg_inclusion_compare);
+        size_t write = 1;
+        for (size_t read = 1; read < ctx.count; ++read) {
+            if (strcmp(ctx.paths[read], ctx.paths[write - 1]) != 0) {
+                ctx.paths[write] = ctx.paths[read];
+                write++;
+            } else {
+                free(ctx.paths[read]);
+            }
+        }
+        ctx.count = write;
+    }
+    out_unit->includes = ctx.paths;
+    out_unit->include_count = ctx.count;
+    return true;
+}
+
 void cg_frontend_unit_init(cg_frontend_unit_t *unit) {
     if (unit == NULL) {
         return;
@@ -34,6 +115,8 @@ void cg_frontend_unit_init(cg_frontend_unit_t *unit) {
     unit->diagnostics = NULL;
     unit->diagnostic_count = 0;
     unit->has_errors = false;
+    unit->includes = NULL;
+    unit->include_count = 0;
 }
 
 void cg_frontend_unit_free(cg_frontend_unit_t *unit) {
@@ -61,6 +144,10 @@ void cg_frontend_unit_free(cg_frontend_unit_t *unit) {
         cg_frontend_source_loc_free(&unit->diagnostics[idx].location);
     }
     free(unit->diagnostics);
+    for (size_t idx = 0; idx < unit->include_count; ++idx) {
+        free(unit->includes[idx]);
+    }
+    free((void *)unit->includes);
     cg_frontend_unit_init(unit);
 }
 
@@ -335,6 +422,14 @@ bool cg_frontend_parse_unit(const cg_translation_unit_t *trans_unit, cg_frontend
         clang_disposeIndex(index);
         cg_frontend_unit_free(out_unit);
         cg_frontend_set_error(err_buf, err_buf_size, "out of memory collecting diagnostics");
+        return false;
+    }
+
+    if (!cg_collect_inclusions(cx_unit, out_unit)) {
+        clang_disposeTranslationUnit(cx_unit);
+        clang_disposeIndex(index);
+        cg_frontend_unit_free(out_unit);
+        cg_frontend_set_error(err_buf, err_buf_size, "out of memory collecting includes");
         return false;
     }
 

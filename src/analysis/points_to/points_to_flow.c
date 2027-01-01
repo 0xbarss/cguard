@@ -787,7 +787,10 @@ static bool cg_pt_flow_enqueue(cg_pt_flow_solver_t *solver, size_t function_inde
         return true;
     }
     solver->in_queue[flat] = true;
-    if (solver->queue_count == solver->queue_capacity) {
+    /* The queue is full when the live items reach the array end; the head
+     * offset matters — a compacted queue with head > 0 still fills the
+     * array before `queue_count` alone reaches the capacity. */
+    if (solver->queue_head + solver->queue_count == solver->queue_capacity) {
         if (solver->queue_head > 0) {
             memmove(solver->queue_function, solver->queue_function + solver->queue_head,
                     solver->queue_count * sizeof(*solver->queue_function));

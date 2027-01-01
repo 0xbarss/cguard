@@ -206,9 +206,11 @@ static bool cg_cg_scan_expr(cg_call_graph_builder_t *builder, const cg_ir_module
     }
     case CG_IR_EXPR_ADDR_OF:
     case CG_IR_EXPR_DEREF:
-    case CG_IR_EXPR_CAST:
-    case CG_IR_EXPR_UNARY:
         return cg_cg_scan_expr(builder, module, caller_node, expr->as.operand);
+    case CG_IR_EXPR_CAST:
+        return cg_cg_scan_expr(builder, module, caller_node, expr->as.cast.operand);
+    case CG_IR_EXPR_UNARY:
+        return cg_cg_scan_expr(builder, module, caller_node, expr->as.unary.operand);
     case CG_IR_EXPR_FIELD:
         return cg_cg_scan_expr(builder, module, caller_node, expr->as.field.base);
     case CG_IR_EXPR_INDEX:

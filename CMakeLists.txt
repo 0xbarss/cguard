@@ -116,6 +116,7 @@ add_library(cguard_core STATIC
     src/ir/ir_module.c
     src/ir/ir_stmt.c
     src/project/compile_commands.c
+    src/project/incremental.c
     src/project/project.c
 )
 target_include_directories(cguard_core
@@ -303,6 +304,17 @@ if(BUILD_TESTING)
     add_test(NAME cguard_regression_escapes_test
         COMMAND cguard_regression_escapes_test)
 
+    add_executable(cguard_regression_incremental_test
+        tests/regression/test_incremental_regression.c)
+    target_link_libraries(cguard_regression_incremental_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_regression_incremental_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/fixtures"
+            _POSIX_C_SOURCE=200809L
+    )
+    add_test(NAME cguard_regression_incremental_test
+        COMMAND cguard_regression_incremental_test)
+
     add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
     target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)
     target_include_directories(cguard_bench_alias_test PRIVATE
@@ -317,6 +329,14 @@ if(BUILD_TESTING)
     target_compile_definitions(cguard_bench_context_test PRIVATE _POSIX_C_SOURCE=200809L)
     add_test(NAME cguard_bench_context_test COMMAND cguard_bench_context_test)
 
+    add_executable(cguard_bench_real_project_test
+        tests/benchmarks/test_real_project_benchmark.c)
+    target_link_libraries(cguard_bench_real_project_test PRIVATE cguard_core)
+    target_include_directories(cguard_bench_real_project_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    target_compile_definitions(cguard_bench_real_project_test PRIVATE _POSIX_C_SOURCE=200809L)
+    add_test(NAME cguard_bench_real_project_test COMMAND cguard_bench_real_project_test)
+
     add_executable(cguard_unit_frontend_ir_test tests/unit/test_frontend_ir.c)
     target_link_libraries(cguard_unit_frontend_ir_test PRIVATE cguard_core)
     target_compile_definitions(cguard_unit_frontend_ir_test
@@ -324,6 +344,15 @@ if(BUILD_TESTING)
             CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
     )
     add_test(NAME cguard_unit_frontend_ir_test COMMAND cguard_unit_frontend_ir_test)
+
+    add_executable(cguard_unit_incremental_test tests/unit/test_incremental.c)
+    target_link_libraries(cguard_unit_incremental_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_unit_incremental_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            _POSIX_C_SOURCE=200809L
+    )
+    add_test(NAME cguard_unit_incremental_test COMMAND cguard_unit_incremental_test)
 
     add_executable(cguard_integration_frontend_eval_test tests/integration/test_frontend_eval.c)
     target_link_libraries(cguard_integration_frontend_eval_test PRIVATE cguard_core)

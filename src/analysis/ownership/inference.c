@@ -493,7 +493,10 @@ static bool cg_own_enqueue(cg_own_solver_t *solver, size_t flat) {
         return true;
     }
     solver->in_queue[flat] = true;
-    if (solver->queue_count == solver->queue_capacity) {
+    /* Full means the live items reach the array end; the head offset matters
+     * (a queue with head > 0 fills the array before `queue_count` alone
+     * reaches the capacity). */
+    if (solver->queue_head + solver->queue_count == solver->queue_capacity) {
         if (solver->queue_head > 0) {
             memmove(solver->queue, solver->queue + solver->queue_head,
                     solver->queue_count * sizeof(*solver->queue));

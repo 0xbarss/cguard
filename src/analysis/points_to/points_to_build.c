@@ -740,9 +740,11 @@ bool cg_pt_collect_expr(cg_pt_scan_t *scan, const cg_ir_expr_t *expr) {
         return cg_pt_register_addr_of(scan, expr->as.operand) &&
                cg_pt_collect_expr(scan, expr->as.operand);
     case CG_IR_EXPR_DEREF:
-    case CG_IR_EXPR_CAST:
-    case CG_IR_EXPR_UNARY:
         return cg_pt_collect_expr(scan, expr->as.operand);
+    case CG_IR_EXPR_CAST:
+        return cg_pt_collect_expr(scan, expr->as.cast.operand);
+    case CG_IR_EXPR_UNARY:
+        return cg_pt_collect_expr(scan, expr->as.unary.operand);
     case CG_IR_EXPR_FIELD:
         return cg_pt_collect_expr(scan, expr->as.field.base);
     case CG_IR_EXPR_INDEX:

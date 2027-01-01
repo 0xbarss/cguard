@@ -47,6 +47,17 @@ typedef struct cg_frontend_unit {
     cg_diagnostic_t *diagnostics;
     size_t diagnostic_count;
     bool has_errors;
+    /*
+     * Every file in the translation unit's inclusion closure (the source
+     * file itself, headers pulled in directly or transitively, and system
+     * headers), as reported by libclang. Sorted by path, deduplicated,
+     * owned by the unit. Consumers that fingerprint the unit's parse
+     * inputs (incremental re-analysis) hash these files' contents: a
+     * changed header must invalidate the translation units that include
+     * it even when the source file itself is untouched.
+     */
+    char **includes;
+    size_t include_count;
 } cg_frontend_unit_t;
 
 void cg_frontend_unit_init(cg_frontend_unit_t *unit);

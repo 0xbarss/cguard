@@ -259,11 +259,14 @@ static int test_buggy_fixture(cg_test_runner_t *runner) {
              pin_conflict(strict, &run, "lif_nll_cross", 50, 48, "alias", CG_DIAG_POTENTIAL);
     cg_diag_report_free(strict);
 
-    /* The liveness-backed solve: both borrows ended at their last uses —
-     * zero conflicts and zero findings on identical code. */
-    CG_TEST_ASSERT_EQ_INT(runner, 0, cg_borrow_conflict_count(run.nll_borrows));
+    /* The liveness-backed solve: the terminated-view pair ends at its last
+     * use and drops out, but the cross-block pair survives — `data` is
+     * still live at the tail write (the free that follows it), so the
+     * branch write and the tail write may overlap. */
+    CG_TEST_ASSERT_EQ_INT(runner, 1, cg_borrow_conflict_count(run.nll_borrows));
     cg_diag_report_t *nll_strict = cg_borrow_scan(run.nll_borrows, CG_BORROW_POLICY_STRICT);
-    solved = solved && nll_strict != NULL && nll_strict->finding_count == 0;
+    solved = solved && nll_strict != NULL && nll_strict->finding_count == 1 &&
+             pin_conflict(nll_strict, &run, "lif_nll_cross", 50, 48, "alias", CG_DIAG_POTENTIAL);
     cg_diag_report_free(nll_strict);
 
     run_free(&run);

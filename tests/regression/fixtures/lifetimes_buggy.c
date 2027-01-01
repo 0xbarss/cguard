@@ -38,9 +38,9 @@ void lif_nll_terminated(void) {
     (void)value;
 }
 
-/* A write in one branch and a write after the merge: `data` is never used
-   again, so the branch's borrow ends before the tail write under the
-   non-lexical model (the lexical model records the may-overlap). */
+/* A write in one branch and a write after the merge: `data` is still live
+   at the tail write (the free that follows), so the may-overlap survives
+   the non-lexical model; the terminated pair above is what it drops. */
 void lif_nll_cross(int flag) {
     int *data = malloc(4);
     int *alias = data;

@@ -141,9 +141,11 @@ static bool lt_walk_children(lt_walk_t *walk, const cg_ir_expr_t *expr) {
     }
     case CG_IR_EXPR_ADDR_OF:
     case CG_IR_EXPR_DEREF:
-    case CG_IR_EXPR_CAST:
-    case CG_IR_EXPR_UNARY:
         return lt_walk_expr(walk, expr->as.operand);
+    case CG_IR_EXPR_CAST:
+        return lt_walk_expr(walk, expr->as.cast.operand);
+    case CG_IR_EXPR_UNARY:
+        return lt_walk_expr(walk, expr->as.unary.operand);
     case CG_IR_EXPR_FIELD:
         return lt_walk_expr(walk, expr->as.field.base);
     case CG_IR_EXPR_INDEX:
@@ -283,10 +285,14 @@ static const cg_ir_variable_t *lt_base_variable(const cg_ir_expr_t *expr) {
         case CG_IR_EXPR_VAR_REF:
             return expr->as.var;
         case CG_IR_EXPR_DEREF:
-        case CG_IR_EXPR_CAST:
-        case CG_IR_EXPR_UNARY:
         case CG_IR_EXPR_ADDR_OF:
             expr = expr->as.operand;
+            break;
+        case CG_IR_EXPR_CAST:
+            expr = expr->as.cast.operand;
+            break;
+        case CG_IR_EXPR_UNARY:
+            expr = expr->as.unary.operand;
             break;
         case CG_IR_EXPR_FIELD:
             expr = expr->as.field.base;
