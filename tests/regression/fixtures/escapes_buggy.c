@@ -16,8 +16,7 @@ struct box {
     int used;
 };
 
-static void on_event(void) {
-}
+static void on_event(void) {}
 
 void register_handler(void (*handler)(void), void *context);
 

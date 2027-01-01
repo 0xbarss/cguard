@@ -244,13 +244,13 @@ static int test_clean_fixture(cg_test_runner_t *runner) {
      * callback registration last. */
     size_t make_box = function_index_of(&run, "make_box");
     bool solved =
-        pin_escape(&run, "store_globally", 0, CG_ESCAPE_MECHANISM_GLOBAL, 0, 0, NULL, 25) &&
+        pin_escape(&run, "store_globally", 0, CG_ESCAPE_MECHANISM_GLOBAL, 0, 0, NULL, 24) &&
         make_box != SIZE_MAX && cg_sum_escape_count(run.summaries, make_box) == 2 &&
-        pin_escape(&run, "make_box", 0, CG_ESCAPE_MECHANISM_FIELD, 2, 0, NULL, 36) &&
+        pin_escape(&run, "make_box", 0, CG_ESCAPE_MECHANISM_FIELD, 2, 0, NULL, 35) &&
         pin_escape(&run, "make_box", 1, CG_ESCAPE_MECHANISM_RETURN, 1, CG_ESCAPE_NO_TARGET, NULL,
-                   38) &&
+                   37) &&
         pin_escape(&run, "use_callback", 0, CG_ESCAPE_MECHANISM_CALLBACK, 3, CG_ESCAPE_NO_TARGET,
-                   "register_handler", 43);
+                   "register_handler", 42);
     /* The callback call site at the unmodeled callee records its
      * uncertainty. */
     size_t use_callback = function_index_of(&run, "use_callback");
@@ -275,7 +275,7 @@ static int test_buggy_fixture(cg_test_runner_t *runner) {
     CG_TEST_ASSERT_EQ_INT(runner, 1, run.safety_report->finding_count);
 
     bool solved = run.safety_report->finding_count == 1 &&
-                  pin_leak(run.safety_report, &run, "leak_field_data", 29);
+                  pin_leak(run.safety_report, &run, "leak_field_data", 28);
     /* The field-escape candidate is dropped (the base does not escape); the
      * other two escapes record. */
     /* Resource indices: leak_field_data allocates the box and the field
@@ -283,9 +283,9 @@ static int test_buggy_fixture(cg_test_runner_t *runner) {
     size_t leak_field_data = function_index_of(&run, "leak_field_data");
     bool dropped =
         leak_field_data != SIZE_MAX && cg_sum_escape_count(run.summaries, leak_field_data) == 0 &&
-        pin_escape(&run, "keep_globally", 0, CG_ESCAPE_MECHANISM_GLOBAL, 2, 0, NULL, 35) &&
+        pin_escape(&run, "keep_globally", 0, CG_ESCAPE_MECHANISM_GLOBAL, 2, 0, NULL, 34) &&
         pin_escape(&run, "keep_callback", 0, CG_ESCAPE_MECHANISM_CALLBACK, 3, CG_ESCAPE_NO_TARGET,
-                   "register_handler", 43);
+                   "register_handler", 42);
     run_free(&run);
     CG_TEST_ASSERT_EQ_INT(runner, 1, solved && dropped ? 1 : 0);
     return 0;

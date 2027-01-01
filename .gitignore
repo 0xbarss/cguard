@@ -1,5 +1,10 @@
 # Documentation
 docs/*
+# Published documentation (the rest of docs/ stays ignored)
+!docs/README.md
+!docs/architecture.md
+!docs/limitations.md
+!docs/diagnostics.md
 
 # Build artifacts
 build/

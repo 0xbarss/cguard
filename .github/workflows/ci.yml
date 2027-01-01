@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint (clang-format, clang-tidy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM 23 toolchain
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-23 clang-format-23 clang-tidy-23 libclang-23-dev llvm-23 cmake ninja-build
+          # The LLVM packages ship version-suffixed binaries; expose the
+          # unversioned names the build and lint commands use.
+          for tool in clang clang-format clang-tidy llvm-config; do
+            sudo ln -s "$(command -v "${tool}-23")" "/usr/local/bin/${tool}"
+          done
+
+      - name: Check formatting
+        run: git ls-files '*.c' '*.h' | xargs clang-format --dry-run --Werror
+
+      - name: Configure (compile database for clang-tidy)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang
+
+      - name: Run clang-tidy
+        run: git ls-files '*.c' '*.h' | grep -vE '(^|/)fixtures/' | xargs clang-tidy -p build --warnings-as-errors='*'
+
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Debug
+            build-type: Debug
+            sanitizers: "OFF"
+          - name: Release
+            build-type: Release
+            sanitizers: "OFF"
+          - name: Debug + ASan/UBSan
+            build-type: Debug
+            sanitizers: "ON"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM 23 toolchain
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-23 clang-format-23 clang-tidy-23 libclang-23-dev llvm-23 cmake ninja-build
+          # The LLVM packages ship version-suffixed binaries; expose the
+          # unversioned names the build and lint commands use.
+          for tool in clang clang-format clang-tidy llvm-config; do
+            sudo ln -s "$(command -v "${tool}-23")" "/usr/local/bin/${tool}"
+          done
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build-type }}
+          -DCGUARD_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
+          -DCGUARD_WARNINGS_AS_ERRORS=ON
+          -DCMAKE_C_COMPILER=clang
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
