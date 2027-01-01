@@ -89,6 +89,7 @@ endif()
 
 add_library(cguard_core STATIC
     src/analysis/alias/alias.c
+    src/analysis/borrow/borrow.c
     src/analysis/dataflow/dataflow.c
     src/analysis/escape/escape.c
     src/analysis/interprocedural/summaries.c
@@ -233,6 +234,10 @@ if(BUILD_TESTING)
     add_test(NAME cguard_unit_contract_validation_test
         COMMAND cguard_unit_contract_validation_test)
 
+    add_executable(cguard_unit_borrow_test tests/unit/test_borrow.c)
+    target_link_libraries(cguard_unit_borrow_test PRIVATE cguard_core)
+    add_test(NAME cguard_unit_borrow_test COMMAND cguard_unit_borrow_test)
+
     add_executable(cguard_regression_summaries_test
         tests/regression/test_summaries_regression.c)
     target_link_libraries(cguard_regression_summaries_test PRIVATE cguard_core)
@@ -262,6 +267,16 @@ if(BUILD_TESTING)
     )
     add_test(NAME cguard_regression_contracts_test
         COMMAND cguard_regression_contracts_test)
+
+    add_executable(cguard_regression_borrow_test
+        tests/regression/test_borrow_regression.c)
+    target_link_libraries(cguard_regression_borrow_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_regression_borrow_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/fixtures"
+    )
+    add_test(NAME cguard_regression_borrow_test
+        COMMAND cguard_regression_borrow_test)
 
     add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
     target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)

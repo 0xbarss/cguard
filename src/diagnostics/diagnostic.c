@@ -29,6 +29,7 @@ static const char *const finding_ids[] = {
     [CG_DIAG_MEMORY_LEAK] = "CGRD-MEMORY-LEAK",
     [CG_DIAG_INVALID_FREE] = "CGRD-INVALID-FREE",
     [CG_DIAG_USE_AFTER_INVALIDATION] = "CGRD-USE-AFTER-INVALIDATION",
+    [CG_DIAG_CONFLICTING_BORROW] = "CGRD-CONFLICTING-BORROW",
 };
 
 static const char *const severity_names[] = {
@@ -193,18 +194,21 @@ static void cg_diag_append_correction(cg_diag_buffer_t *buffer, cg_diag_finding_
         correction = "Use the pointer returned by the replacement; drop aliases to the old "
                      "allocation.";
         break;
+    case CG_DIAG_CONFLICTING_BORROW:
+        correction = "Scope the accesses so a mutable borrow does not overlap with other borrows "
+                     "of the resource; end the earlier borrow (or drop the alias) before the "
+                     "later access.";
+        break;
     }
     (void)cg_diag_buffer_append(buffer, "Suggested correction:\n    ");
     (void)cg_diag_buffer_append(buffer, correction != NULL ? correction : "Review the finding.");
     (void)cg_diag_buffer_append(buffer, "\n");
 }
 
-/* Appends the finding-specific body: the one-sentence analysis, the
- * labeled source locations, and the ownership explanation of the finding's
- * resource at the finding's program point. Returns false on allocation
- * failure. */
-static bool cg_diag_append_body(cg_diag_buffer_t *buffer, const cg_diag_report_t *report,
-                                const cg_diag_finding_t *finding) {
+/* Appends the finding-specific analysis sentence (the one-sentence intro
+ * keyed by the finding's kind, naming the involved pointer when the record
+ * carries one). */
+static void cg_diag_append_intro(cg_diag_buffer_t *buffer, const cg_diag_finding_t *finding) {
     const char *pointer = finding->expression != NULL ? finding->expression : NULL;
     switch (finding->kind) {
     case CG_DIAG_USE_AFTER_FREE:
@@ -243,7 +247,29 @@ static bool cg_diag_append_body(cg_diag_buffer_t *buffer, const cg_diag_report_t
                               "moved the allocation's lifetime.\n\n",
             pointer != NULL ? pointer : "");
         break;
+    case CG_DIAG_CONFLICTING_BORROW:
+        (void)cg_diag_buffer_appendf(
+            buffer,
+            pointer != NULL ? "The access through `%s` overlaps another borrow of the resource: "
+                              "the exclusive-borrow policy requires a mutable borrow not to "
+                              "overlap with other accesses to the same resource. This is a CGuard "
+                              "policy violation, not necessarily a C memory-safety defect.\n\n"
+                            : "An access overlaps another borrow of the resource: the "
+                              "exclusive-borrow policy requires a mutable borrow not to overlap "
+                              "with other accesses to the same resource. This is a CGuard policy "
+                              "violation, not necessarily a C memory-safety defect.\n\n",
+            pointer != NULL ? pointer : "");
+        break;
     }
+}
+
+/* Appends the finding-specific body: the one-sentence analysis, the
+ * labeled source locations, and the ownership explanation of the finding's
+ * resource at the finding's program point. Returns false on allocation
+ * failure. */
+static bool cg_diag_append_body(cg_diag_buffer_t *buffer, const cg_diag_report_t *report,
+                                const cg_diag_finding_t *finding) {
+    cg_diag_append_intro(buffer, finding);
     if (finding->kind == CG_DIAG_MEMORY_LEAK) {
         cg_diag_append_labeled_location(buffer, "Allocation", finding->location);
     } else if (finding->has_related) {
@@ -258,6 +284,10 @@ static bool cg_diag_append_body(cg_diag_buffer_t *buffer, const cg_diag_report_t
         case CG_DIAG_USE_AFTER_INVALIDATION:
             related_label = "Replacement";
             location_label = finding->kind == CG_DIAG_INVALID_FREE ? "Release" : "Stale use";
+            break;
+        case CG_DIAG_CONFLICTING_BORROW:
+            related_label = "First borrow";
+            location_label = "Overlapping access";
             break;
         case CG_DIAG_USE_AFTER_FREE:
         case CG_DIAG_MEMORY_LEAK:
