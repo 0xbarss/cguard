@@ -32,7 +32,9 @@
  * mechanism's precision: the field-stored resource whose base is released
  * inside the function keeps its leak finding (the field dies with the
  * base), while the global store and the callback registration still unlink
- * theirs.
+ * theirs. The thread fixture pins the thread-spawn mechanism: the owned
+ * context argument of a thread-spawn call at an unmodeled callee escapes
+ * under the thread mechanism and unlinks its leak.
  *
  * Test bodies are flat, assert-dense sequences by design; the cognitive
  * complexity they carry comes from CG_TEST_ASSERT/CG_TEST_RUN expansions,
@@ -289,10 +291,36 @@ static int test_buggy_fixture(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* The thread fixture: the thread-spawn escape unlinks the exit leak; the
+ * plain scan reports it. */
+static int test_thread_fixture(cg_test_runner_t *runner) {
+    regression_run_t run;
+    if (!run_pipeline(&run, "escapes_thread.c")) {
+        return 1;
+    }
+    cg_diag_report_t *plain = cg_memory_safety_scan(run.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1);
+    cg_diag_report_free(plain);
+    CG_TEST_ASSERT_EQ_INT(runner, 0, run.safety_report->finding_count);
+
+    /* The context argument (the only heap site, resource 0) escapes under
+     * the thread mechanism; the call site records its uncertainty. */
+    size_t use_thread = function_index_of(&run, "use_thread");
+    bool solved = use_thread != SIZE_MAX && cg_sum_escape_count(run.summaries, use_thread) == 1 &&
+                  pin_escape(&run, "use_thread", 0, CG_ESCAPE_MECHANISM_THREAD, 0,
+                             CG_ESCAPE_NO_TARGET, "pthread_create", 21);
+    bool uncertainty =
+        use_thread != SIZE_MAX && cg_sum_unresolved_call_count(run.summaries, use_thread) == 1;
+    run_free(&run);
+    CG_TEST_ASSERT_EQ_INT(runner, 1, solved && uncertainty ? 1 : 0);
+    return 0;
+}
+
 int main(void) {
     cg_test_runner_t runner = {0, 0, 0};
     CG_TEST_RUN(&runner, test_clean_fixture);
     CG_TEST_RUN(&runner, test_buggy_fixture);
+    CG_TEST_RUN(&runner, test_thread_fixture);
     printf("regression_escapes: %d/%d passed\n", runner.passed, runner.total);
     return runner.failed == 0 ? 0 : 1;
 }

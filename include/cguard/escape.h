@@ -65,6 +65,10 @@ typedef enum cg_escape_mechanism {
     /* The resource is passed to an external or unresolved callee that is
      * also registered with a function-pointer callback. */
     CG_ESCAPE_MECHANISM_CALLBACK,
+    /* The resource is passed to a new thread as the context argument of a
+     * thread-spawn call (the thread may outlive the spawning function). No
+     * synchronization is modeled: every spawn of an owned resource escapes. */
+    CG_ESCAPE_MECHANISM_THREAD,
 } cg_escape_mechanism_t;
 
 typedef struct cg_escape_record {
@@ -75,8 +79,8 @@ typedef struct cg_escape_record {
      * GLOBAL: the module index of the global variable; FIELD: the index of
      * the field slot within its type; CG_ESCAPE_NO_TARGET otherwise. */
     size_t target;
-    /* EXTERNAL_CALL/CALLBACK: borrowed name of the callee the resource was
-     * passed to, or NULL when the callee is an unresolved indirect call.
+    /* EXTERNAL_CALL/CALLBACK/THREAD: borrowed name of the callee the resource
+     * was passed to, or NULL when the callee is an unresolved indirect call.
      * NULL otherwise. */
     const char *callee_name;
     /* Source-location span of the escape site. */

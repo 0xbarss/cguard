@@ -310,6 +310,13 @@ if(BUILD_TESTING)
     target_compile_definitions(cguard_bench_alias_test PRIVATE _POSIX_C_SOURCE=200809L)
     add_test(NAME cguard_bench_alias_test COMMAND cguard_bench_alias_test)
 
+    add_executable(cguard_bench_context_test tests/benchmarks/test_context_benchmark.c)
+    target_link_libraries(cguard_bench_context_test PRIVATE cguard_core)
+    target_include_directories(cguard_bench_context_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    target_compile_definitions(cguard_bench_context_test PRIVATE _POSIX_C_SOURCE=200809L)
+    add_test(NAME cguard_bench_context_test COMMAND cguard_bench_context_test)
+
     add_executable(cguard_unit_frontend_ir_test tests/unit/test_frontend_ir.c)
     target_link_libraries(cguard_unit_frontend_ir_test PRIVATE cguard_core)
     target_compile_definitions(cguard_unit_frontend_ir_test

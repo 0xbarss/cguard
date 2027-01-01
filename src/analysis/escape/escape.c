@@ -77,6 +77,8 @@ const char *cg_escape_mechanism_name(cg_escape_mechanism_t mechanism) {
         return "struct field";
     case CG_ESCAPE_MECHANISM_CALLBACK:
         return "callback";
+    case CG_ESCAPE_MECHANISM_THREAD:
+        return "thread";
     }
     return "unknown";
 }

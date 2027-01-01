@@ -1361,6 +1361,131 @@ static int test_callback_borrow_override(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* --- Thread spawn: the context argument of a thread-spawn call escapes
+ * under the thread mechanism, with resource-level precision --- */
+
+static int test_thread_escape(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* int pthread_create(void **t, void *attr, void *(*start)(void *),
+     * void *context); — declaration, no contract. void worker(void *c) {} —
+     * the thread function. void use_thread(void) { void *c = malloc(8);
+     * pthread_create(&h, 0, worker, c); } */
+    cg_ir_function_t *pthread_decl = add_function(&env, "pthread_create", false);
+    cg_ir_function_t *worker = add_function(&env, "worker", true);
+    cg_ir_function_t *use_thread = add_function(&env, "use_thread", true);
+    cg_ir_variable_t *local_h = add_local(&env, use_thread, "h", env.ptr_type, 3);
+    cg_ir_variable_t *local_c = add_local(&env, use_thread, "c", env.ptr_type, 4);
+    cg_ir_expr_t *alloc = alloc_call(&env, 5);
+    cg_ir_stmt_t *alloc_stmt =
+        alloc != NULL && local_c != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_c, 5), alloc, span_on_line(5))
+            : NULL;
+    cg_ir_expr_t *null_const = cg_ir_expr_const_null(env.module, env.ptr_type, span_on_line(6));
+    cg_ir_expr_t *worker_ref = cg_ir_expr_func_ref(env.module, "worker", NULL, span_on_line(6));
+    cg_ir_expr_t *args[4] = {
+        local_h != NULL ? var_ref(&env, local_h, 6) : NULL,
+        null_const,
+        worker_ref,
+        local_c != NULL ? var_ref(&env, local_c, 6) : NULL,
+    };
+    cg_ir_expr_t *spawn =
+        args[0] != NULL && args[3] != NULL && null_const != NULL && worker_ref != NULL
+            ? call_fn(&env, "pthread_create", args, 4, 6)
+            : NULL;
+    cg_ir_stmt_t *spawn_stmt =
+        spawn != NULL ? cg_ir_stmt_expr(env.module, spawn, span_on_line(6)) : NULL;
+    CG_TEST_ASSERT(runner, pthread_decl != NULL && worker != NULL && use_thread != NULL &&
+                               local_h != NULL && local_c != NULL && alloc_stmt != NULL &&
+                               spawn_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc_stmt, spawn_stmt};
+    /* CFGs in function order: the declaration, the thread function, the
+     * user. */
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, pthread_decl) && env_add_cfg(&env, worker) &&
+                               finish_function(&env, use_thread, body_stmts, 2, 4));
+    if (!env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The declaration stays an unresolved call site (explicit uncertainty). */
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 2) == 1);
+    const cg_sum_unresolved_call_t *unresolved = cg_sum_unresolved_call_at(env.summaries, 2, 0);
+    CG_TEST_ASSERT(runner, unresolved != NULL && unresolved->callee_name != NULL &&
+                               strcmp(unresolved->callee_name, "pthread_create") == 0 &&
+                               !unresolved->indirect);
+    /* The context argument escapes under the thread mechanism — exactly the
+     * resource it carries; the other arguments carry none. */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 2) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 2, 0);
+    CG_TEST_ASSERT(runner, escape != NULL && escape->mechanism == CG_ESCAPE_MECHANISM_THREAD &&
+                               escape->resource == 0 && escape->callee_name != NULL &&
+                               strcmp(escape->callee_name, "pthread_create") == 0);
+    /* The escape unlinks the exit leak. */
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+static int test_thread_spawn_fallback(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* The context argument carries no tracked resource: the thread path
+     * records nothing and the generic path runs unchanged — the callback
+     * registration escapes every argument instead. */
+    cg_ir_function_t *pthread_decl = add_function(&env, "pthread_create", false);
+    cg_ir_function_t *worker = add_function(&env, "worker", true);
+    cg_ir_function_t *use_thread = add_function(&env, "use_thread", true);
+    cg_ir_variable_t *local_c = add_local(&env, use_thread, "c", env.ptr_type, 3);
+    cg_ir_variable_t *local_h = add_local(&env, use_thread, "h", env.ptr_type, 4);
+    cg_ir_expr_t *alloc = alloc_call(&env, 5);
+    cg_ir_stmt_t *alloc_stmt =
+        alloc != NULL && local_c != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_c, 5), alloc, span_on_line(5))
+            : NULL;
+    cg_ir_expr_t *null_const = cg_ir_expr_const_null(env.module, env.ptr_type, span_on_line(6));
+    cg_ir_expr_t *worker_ref = cg_ir_expr_func_ref(env.module, "worker", NULL, span_on_line(6));
+    /* pthread_create(c, 0, worker, h) — the context argument (h) carries no
+     * resource; the allocated value rides argument 0 instead. */
+    cg_ir_expr_t *args[4] = {
+        local_c != NULL ? var_ref(&env, local_c, 6) : NULL,
+        null_const,
+        worker_ref,
+        local_h != NULL ? var_ref(&env, local_h, 6) : NULL,
+    };
+    cg_ir_expr_t *spawn =
+        args[0] != NULL && args[3] != NULL && null_const != NULL && worker_ref != NULL
+            ? call_fn(&env, "pthread_create", args, 4, 6)
+            : NULL;
+    cg_ir_stmt_t *spawn_stmt =
+        spawn != NULL ? cg_ir_stmt_expr(env.module, spawn, span_on_line(6)) : NULL;
+    CG_TEST_ASSERT(runner, pthread_decl != NULL && worker != NULL && use_thread != NULL &&
+                               local_c != NULL && local_h != NULL && alloc_stmt != NULL &&
+                               spawn_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc_stmt, spawn_stmt};
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, pthread_decl) && env_add_cfg(&env, worker) &&
+                               finish_function(&env, use_thread, body_stmts, 2, 4));
+    if (!env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The generic path runs: the callback registration escapes the argument
+     * that carries the resource (not the thread mechanism). */
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 2) == 1);
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 2) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 2, 0);
+    CG_TEST_ASSERT(runner, escape != NULL && escape->mechanism == CG_ESCAPE_MECHANISM_CALLBACK &&
+                               escape->resource == 0 && escape->callee_name != NULL &&
+                               strcmp(escape->callee_name, "pthread_create") == 0);
+    env_free(&env);
+    return 0;
+}
+
 /* --- Declaration uncertainty: a call to a body-less declaration without a
  * contract model records the unresolved call site and escapes its
  * arguments --- */
@@ -2002,6 +2127,8 @@ int main(void) {
     CG_TEST_RUN(&runner, test_field_escape_base_stays);
     CG_TEST_RUN(&runner, test_callback_escape);
     CG_TEST_RUN(&runner, test_callback_borrow_override);
+    CG_TEST_RUN(&runner, test_thread_escape);
+    CG_TEST_RUN(&runner, test_thread_spawn_fallback);
     CG_TEST_RUN(&runner, test_declaration_uncertainty);
     CG_TEST_RUN(&runner, test_indirect_resolved);
     CG_TEST_RUN(&runner, test_indirect_unresolved);

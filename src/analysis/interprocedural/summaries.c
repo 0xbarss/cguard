@@ -108,6 +108,9 @@ typedef enum cg_sum_fact_kind {
     /* One of the function's own resources is passed to an external or
      * unresolved callee registered with a function-pointer callback. */
     CG_SUM_FACT_ESCAPE_CALLBACK,
+    /* One of the function's own resources is passed to a new thread as the
+     * context argument of a thread-spawn call. */
+    CG_SUM_FACT_ESCAPE_THREAD,
     /* A call site whose callee stays unknown (explicit uncertainty). */
     CG_SUM_FACT_UNRESOLVED_CALL,
 } cg_sum_fact_kind_t;
@@ -926,6 +929,27 @@ static bool cg_sum_visit_field_escape(size_t source, void *user) {
     return cg_sum_record_fact(analysis, &fact);
 }
 
+/* One of the function's own resources is passed to a new thread as the
+ * context argument of a thread-spawn call: the thread can retain the resource
+ * past the call, and no synchronization is modeled — every spawn of an owned
+ * resource escapes. */
+static bool cg_sum_visit_thread_escape(size_t source, void *user) {
+    cg_sum_escape_context_t *ctx = (cg_sum_escape_context_t *)user;
+    cg_sum_analysis_t *analysis = ctx->analysis;
+    if (source < analysis->param_count ||
+        source >= analysis->param_count + analysis->resources->resource_count) {
+        return true;
+    }
+    cg_sum_fact_t fact;
+    memset(&fact, 0, sizeof(fact));
+    fact.kind = CG_SUM_FACT_ESCAPE_THREAD;
+    fact.resource = source - analysis->param_count;
+    fact.external_name = ctx->external_name;
+    fact.expr = ctx->expr;
+    fact.site = ctx->span;
+    return cg_sum_record_fact(analysis, &fact);
+}
+
 /* One of the function's own resources is passed to a callee that is also
  * registered with a function-pointer callback: the callback can make the
  * callee retain the argument past the call, so the escape does not depend on
@@ -1089,6 +1113,48 @@ static bool cg_sum_record_callback_escapes(cg_sum_analysis_t *analysis, const un
     return true;
 }
 
+/* The context argument of a thread-spawn call: the argument the new thread
+ * runs with (the fourth argument of pthread_create's signature). */
+#define CG_SUM_THREAD_CONTEXT_ARG ((size_t)3)
+
+/* The thread-spawn names the escape analysis recognizes: a call to one of
+ * these names whose context argument carries one of the function's own
+ * resources records a thread escape for exactly those resources. The table
+ * is the extension point for further spawn families. */
+static const char *const cg_sum_thread_spawn_names[] = {"pthread_create"};
+
+static bool cg_sum_is_thread_spawn(const char *name) {
+    if (name == NULL) {
+        return false;
+    }
+    for (size_t idx = 0;
+         idx < sizeof(cg_sum_thread_spawn_names) / sizeof(*cg_sum_thread_spawn_names); idx++) {
+        if (strcmp(cg_sum_thread_spawn_names[idx], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Records the thread-spawn escape: the context argument of a thread-spawn
+ * call carries the function's own resources into the new thread. Like the
+ * callback registration, the spawn overrides a contract's parameter
+ * declarations (the spawned thread can retain the argument past the call).
+ * When the context argument carries no tracked resource nothing is recorded;
+ * the caller then falls back to the generic external path. */
+static bool cg_sum_record_thread_escape(cg_sum_analysis_t *analysis, const unsigned char *state,
+                                        const cg_ir_expr_t *call, const char *external_name) {
+    cg_sum_escape_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.analysis = analysis;
+    ctx.state = state;
+    ctx.expr = call;
+    ctx.span = call->span;
+    ctx.external_name = external_name;
+    return cg_sum_visit_expr(analysis, state, call->as.call.args[CG_SUM_THREAD_CONTEXT_ARG],
+                             cg_sum_visit_thread_escape, &ctx, false);
+}
+
 /* The contract model of a call whose targets include body-less declarations:
  * a library model for a declared name still applies (a call to a declaration
  * resolves to a module function that carries no body facts). `contract_name`
@@ -1136,11 +1202,20 @@ static bool cg_sum_record_unknown_target(cg_sum_analysis_t *analysis, const unsi
         succeeded = cg_sum_record_unresolved(analysis, call, contract_name, callee->indirect);
     }
     if (succeeded && (unresolved || contract != NULL)) {
-        if (cg_sum_call_registers_callback(analysis, call)) {
-            succeeded = cg_sum_record_callback_escapes(analysis, state, call, contract_name);
-        } else {
-            succeeded =
-                cg_sum_record_external_escapes(analysis, state, call, contract_name, contract);
+        bool thread_handled = false;
+        if (cg_sum_is_thread_spawn(contract_name) &&
+            call->as.call.arg_count > CG_SUM_THREAD_CONTEXT_ARG) {
+            size_t facts_before = analysis->fact_count;
+            succeeded = cg_sum_record_thread_escape(analysis, state, call, contract_name);
+            thread_handled = succeeded && analysis->fact_count > facts_before;
+        }
+        if (succeeded && !thread_handled) {
+            if (cg_sum_call_registers_callback(analysis, call)) {
+                succeeded = cg_sum_record_callback_escapes(analysis, state, call, contract_name);
+            } else {
+                succeeded =
+                    cg_sum_record_external_escapes(analysis, state, call, contract_name, contract);
+            }
         }
     }
     return succeeded;
@@ -1157,7 +1232,9 @@ static bool cg_sum_record_unknown_target(cg_sum_analysis_t *analysis, const unsi
  * unresolved call site (its ownership behavior is modeled) and its contracted
  * parameters keep their arguments from escaping — unless the call is also a
  * callback registration (a function-pointer argument), where every argument
- * escapes. A target that is a body-less declaration without a contract model
+ * escapes, or a thread spawn whose context argument carries one of the
+ * function's own resources, where exactly those resources escape to the new
+ * thread. A target that is a body-less declaration without a contract model
  * is an unmodeled callee: the call keeps its explicit uncertainty. */
 static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned char *state,
                                     const cg_ir_expr_t *call) {
@@ -2279,7 +2356,7 @@ static bool cg_sum_resource_escapes(const cg_sum_analysis_t *analysis, size_t re
         }
         if (fact->kind == CG_SUM_FACT_RETURN || fact->kind == CG_SUM_FACT_ESCAPE_OUT_PARAM ||
             fact->kind == CG_SUM_FACT_ESCAPE_EXTERNAL || fact->kind == CG_SUM_FACT_ESCAPE_GLOBAL ||
-            fact->kind == CG_SUM_FACT_ESCAPE_CALLBACK) {
+            fact->kind == CG_SUM_FACT_ESCAPE_CALLBACK || fact->kind == CG_SUM_FACT_ESCAPE_THREAD) {
             return true;
         }
     }
@@ -2288,11 +2365,11 @@ static bool cg_sum_resource_escapes(const cg_sum_analysis_t *analysis, size_t re
 
 /* Fills the escape list: the return evidence with a named resource (the
  * function's own allocations that leave with the caller), the out-parameter
- * stores, the external-call and callback argument escapes, the global
- * stores, and the field stores whose base escapes, in recording order. A
- * field-escape candidate whose base does not escape is dropped: a field slot
- * dies with its base, so a base that stays inside the function keeps the
- * stored value's leak finding. */
+ * stores, the external-call, callback, and thread-spawn argument escapes,
+ * the global stores, and the field stores whose base escapes, in recording
+ * order. A field-escape candidate whose base does not escape is dropped: a
+ * field slot dies with its base, so a base that stays inside the function
+ * keeps the stored value's leak finding. */
 static bool cg_sum_fill_escapes(cg_sum_analysis_t *analysis, cg_sum_function_summary_t *summary) {
     for (size_t idx = 0; idx < analysis->fact_count; idx++) {
         const cg_sum_fact_t *fact = &analysis->facts[idx];
@@ -2335,6 +2412,13 @@ static bool cg_sum_fill_escapes(cg_sum_analysis_t *analysis, cg_sum_function_sum
             record.anchor = fact->expr;
         } else if (fact->kind == CG_SUM_FACT_ESCAPE_CALLBACK) {
             record.mechanism = CG_ESCAPE_MECHANISM_CALLBACK;
+            record.resource = fact->resource;
+            record.target = CG_ESCAPE_NO_TARGET;
+            record.callee_name = fact->external_name;
+            record.site = fact->site;
+            record.anchor = fact->expr;
+        } else if (fact->kind == CG_SUM_FACT_ESCAPE_THREAD) {
+            record.mechanism = CG_ESCAPE_MECHANISM_THREAD;
             record.resource = fact->resource;
             record.target = CG_ESCAPE_NO_TARGET;
             record.callee_name = fact->external_name;
