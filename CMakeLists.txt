@@ -293,6 +293,16 @@ if(BUILD_TESTING)
     add_test(NAME cguard_regression_lifetime_test
         COMMAND cguard_regression_lifetime_test)
 
+    add_executable(cguard_regression_escapes_test
+        tests/regression/test_escapes_regression.c)
+    target_link_libraries(cguard_regression_escapes_test PRIVATE cguard_core)
+    target_compile_definitions(cguard_regression_escapes_test
+        PRIVATE
+            CGUARD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/fixtures"
+    )
+    add_test(NAME cguard_regression_escapes_test
+        COMMAND cguard_regression_escapes_test)
+
     add_executable(cguard_bench_alias_test tests/benchmarks/test_alias_benchmark.c)
     target_link_libraries(cguard_bench_alias_test PRIVATE cguard_core)
     target_include_directories(cguard_bench_alias_test PRIVATE

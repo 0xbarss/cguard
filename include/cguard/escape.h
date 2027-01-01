@@ -21,12 +21,25 @@
  *  - the resource flows to a return statement (the caller receives it);
  *  - the resource is stored into the object an out-parameter may point to
  *    (the caller's object receives it);
+ *  - the resource is stored into global storage — directly (`g = p;`) or
+ *    through a field or index of a global object (`g->f = p;`) — and is
+ *    therefore reachable from anywhere in the program;
+ *  - the resource is stored into the field slot of the function's own object
+ *    (`own->f = p;`): the field slot dies with its base, so the record is
+ *    kept only when the base resource itself escapes — a field of an object
+ *    that leaves the function keeps its contents alive;
+ *  - the resource is passed to an external or unresolved callee together
+ *    with a function-pointer argument (a callback registration): the
+ *    registered callback can make the callee retain its arguments past the
+ *    call;
  *  - the resource is passed to an external or unresolved callee (an unknown
  *    function may retain it).
  *
- * Storing a pointer into a global variable or a long-lived container is not
- * a mechanism here: the IR keeps names outside the lexical scope unknown, so
- * global targets are not visible at this layer.
+ * Boundaries: a function pointer stored into a global or a field carries no
+ * resource identity and records nothing; a callback dispatched through a
+ * wrapper function (the pointer reaches the callee as a parameter) stays
+ * unresolved; long-lived containers other than globals and field slots are
+ * not modeled.
  *
  * Records are site-precise: the same resource escaping through two different
  * sites produces two records. Queries asking whether a resource escapes at
@@ -43,6 +56,15 @@ typedef enum cg_escape_mechanism {
     CG_ESCAPE_MECHANISM_OUT_PARAM,
     /* The resource is passed to an external or unresolved callee. */
     CG_ESCAPE_MECHANISM_EXTERNAL_CALL,
+    /* The resource is stored into global storage (directly or through a
+     * field/index of a global object). */
+    CG_ESCAPE_MECHANISM_GLOBAL,
+    /* The resource is stored into the field slot of the function's own
+     * object, whose storage outlives the function (the base escapes). */
+    CG_ESCAPE_MECHANISM_FIELD,
+    /* The resource is passed to an external or unresolved callee that is
+     * also registered with a function-pointer callback. */
+    CG_ESCAPE_MECHANISM_CALLBACK,
 } cg_escape_mechanism_t;
 
 typedef struct cg_escape_record {
@@ -50,11 +72,12 @@ typedef struct cg_escape_record {
     /* Resource index of the escaping resource. */
     size_t resource;
     /* OUT_PARAM: the out-parameter index the resource is stored through;
-     * CG_ESCAPE_NO_TARGET otherwise. */
+     * GLOBAL: the module index of the global variable; FIELD: the index of
+     * the field slot within its type; CG_ESCAPE_NO_TARGET otherwise. */
     size_t target;
-    /* EXTERNAL_CALL: borrowed name of the callee the resource was passed to,
-     * or NULL when the callee is an unresolved indirect call. NULL
-     * otherwise. */
+    /* EXTERNAL_CALL/CALLBACK: borrowed name of the callee the resource was
+     * passed to, or NULL when the callee is an unresolved indirect call.
+     * NULL otherwise. */
     const char *callee_name;
     /* Source-location span of the escape site. */
     cg_ir_span_t site;
@@ -83,7 +106,8 @@ bool cg_escape_list_add(cg_escape_list_t *list, const cg_escape_record_t *record
 bool cg_escape_list_contains(const cg_escape_list_t *list, size_t resource);
 
 /* The human-readable name of `mechanism` ("return", "out-parameter",
- * "external call"); "unknown" for a value outside the enumeration. */
+ * "external call", "global", "struct field", "callback"); "unknown" for a
+ * value outside the enumeration. */
 const char *cg_escape_mechanism_name(cg_escape_mechanism_t mechanism);
 
 #endif /* CGUARD_ESCAPE_H */

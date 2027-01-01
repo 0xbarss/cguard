@@ -41,6 +41,9 @@ typedef struct cg_frontend_unit {
     size_t symbol_count;
     cg_ast_function_t **functions;
     size_t function_count;
+    /* File-scope (global) variables, in source order. */
+    cg_ast_variable_t **globals;
+    size_t global_count;
     cg_diagnostic_t *diagnostics;
     size_t diagnostic_count;
     bool has_errors;

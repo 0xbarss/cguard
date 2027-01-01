@@ -28,8 +28,8 @@
  * The built-in contracts describe the common standard-library functions the
  * resource models recognize (the allocation and release primitives of
  * cguard/ownership.h) plus the library functions whose ownership behavior the
- * analyses should know: strdup and fopen allocate, fclose consumes, and
- * memcpy/memmove borrow their pointer parameters.
+ * analyses should know: strdup, strndup, aligned_alloc, and fopen allocate,
+ * fclose consumes, and memcpy/memmove borrow their pointer parameters.
  *
  * The fixed allocation/release primitives keep their dedicated recognition in
  * the ownership layer (their kinds carry engine semantics — realloc

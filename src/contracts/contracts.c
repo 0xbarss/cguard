@@ -10,10 +10,14 @@
  * ownership layer — their kinds drive engine semantics (realloc replacement)
  * the contract vocabulary does not express — so their entries here mirror
  * those facts for a consistent contract lookup. The library models
- * (strdup, fopen, fclose, memcpy, memmove) extend the recognition: an owned
- * return makes the call an allocation primitive, a consumed parameter makes
- * it a release primitive, and borrowed parameters keep the call from
- * escaping or consuming the arguments passed there.
+ * (strdup, strndup, aligned_alloc, fopen, fclose, memcpy, memmove) extend the
+ * recognition: an owned return makes the call an allocation primitive, a
+ * consumed parameter makes it a release primitive, and borrowed parameters
+ * keep the call from escaping or consuming the arguments passed there.
+ * Allocator families beyond the built-ins (arenas, pools, project-specific
+ * allocators) are modeled through user contracts in the registry: an
+ * owned-return contract makes the call an allocation primitive like any
+ * built-in.
  */
 
 static const cg_contract_parameter_t PARAM_BORROW_0[] = {{0, CG_CONTRACT_PARAM_BORROW}};
@@ -37,6 +41,14 @@ static const cg_contract_t BUILTIN_CONTRACTS[] = {
         .parameters = PARAM_BORROW_0,
         .parameter_count = 1,
     },
+    {
+        .name = "strndup",
+        .has_return = true,
+        .return_behavior = CG_CONTRACT_RETURN_OWNED,
+        .parameters = PARAM_BORROW_0,
+        .parameter_count = 1,
+    },
+    {.name = "aligned_alloc", .has_return = true, .return_behavior = CG_CONTRACT_RETURN_OWNED},
     {.name = "fopen", .has_return = true, .return_behavior = CG_CONTRACT_RETURN_OWNED},
     {.name = "fclose", .parameters = PARAM_CONSUME_0, .parameter_count = 1},
     {.name = "memcpy", .parameters = PARAM_BORROW_0_1, .parameter_count = 2},

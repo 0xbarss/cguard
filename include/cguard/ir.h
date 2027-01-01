@@ -265,6 +265,17 @@ const char *cg_ir_module_intern_str(cg_ir_module_t *module, const char *str);
 size_t cg_ir_module_function_count(const cg_ir_module_t *module);
 cg_ir_function_t *cg_ir_module_function_at(const cg_ir_module_t *module, size_t index);
 
+/*
+ * File-scope (global) variables. A global is a `cg_ir_variable_t` owned by the
+ * module's variables pool; the module additionally records it in its globals
+ * list in insertion order. Globals are the storage locations names outside
+ * any function body resolve to; function bodies reference them through
+ * ordinary variable references.
+ */
+bool cg_ir_module_add_global(cg_ir_module_t *module, cg_ir_variable_t *variable);
+size_t cg_ir_module_global_count(const cg_ir_module_t *module);
+const cg_ir_variable_t *cg_ir_module_global_at(const cg_ir_module_t *module, size_t index);
+
 /* --- Type constructors --- */
 
 const cg_ir_type_t *cg_ir_type_unknown(cg_ir_module_t *module);

@@ -745,9 +745,42 @@ static int test_full_function_build_and_teardown(cg_test_runner_t *runner) {
     return 0;
 }
 
+static int test_module_globals(cg_test_runner_t *runner) {
+    cg_ir_module_t *module = cg_ir_module_new();
+    CG_TEST_ASSERT(runner, module != NULL);
+    CG_TEST_ASSERT_EQ_INT(runner, 0, (int)cg_ir_module_global_count(module));
+    CG_TEST_ASSERT(runner, cg_ir_module_global_at(module, 0) == NULL);
+    CG_TEST_ASSERT_EQ_INT(runner, 0, (int)cg_ir_module_global_count(NULL));
+    CG_TEST_ASSERT(runner, cg_ir_module_global_at(NULL, 0) == NULL);
+    CG_TEST_ASSERT(runner, !cg_ir_module_add_global(module, NULL));
+    CG_TEST_ASSERT(runner, !cg_ir_module_add_global(NULL, NULL));
+
+    cg_ir_span_t span = {0};
+    const cg_ir_type_t *int_type = cg_ir_type_integer(module, 32, true);
+    const cg_ir_type_t *ptr_type = cg_ir_type_pointer(module, int_type);
+    CG_TEST_ASSERT(runner, int_type != NULL && ptr_type != NULL);
+    cg_ir_variable_t *counter = cg_ir_variable_new(module, "counter", int_type, span);
+    cg_ir_variable_t *buffer = cg_ir_variable_new(module, "buffer", ptr_type, span);
+    CG_TEST_ASSERT(runner, counter != NULL && buffer != NULL);
+    CG_TEST_ASSERT(runner, cg_ir_module_add_global(module, counter));
+    CG_TEST_ASSERT(runner, cg_ir_module_add_global(module, buffer));
+    CG_TEST_ASSERT_EQ_INT(runner, 2, (int)cg_ir_module_global_count(module));
+    CG_TEST_ASSERT(runner, cg_ir_module_global_at(module, 0) == counter);
+    CG_TEST_ASSERT(runner, cg_ir_module_global_at(module, 1) == buffer);
+    CG_TEST_ASSERT(runner, cg_ir_module_global_at(module, 2) == NULL);
+    const cg_ir_variable_t *first = cg_ir_module_global_at(module, 0);
+    CG_TEST_ASSERT(runner,
+                   first != NULL && first->name != NULL && strcmp(first->name, "counter") == 0);
+    CG_TEST_ASSERT(runner, cg_ir_module_function_count(module) == 0);
+
+    cg_ir_module_free(module);
+    return 0;
+}
+
 int main(void) {
     cg_test_runner_t runner = {0, 0, 0};
     CG_TEST_RUN(&runner, test_module_lifecycle);
+    CG_TEST_RUN(&runner, test_module_globals);
     CG_TEST_RUN(&runner, test_string_interning);
     CG_TEST_RUN(&runner, test_primitive_types);
     CG_TEST_RUN(&runner, test_pointer_and_array_types);

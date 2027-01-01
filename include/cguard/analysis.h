@@ -210,9 +210,9 @@ void cg_df_solution_free(cg_df_solution_t *solution);
  *
  * Memory is modeled as abstract objects: stack slots for address-taken
  * variables, heap objects for modeled allocations, static storage for string
- * literals, struct-field slots, and explicit unknowns for pointer values the
- * analysis cannot classify (other call results, integer constants,
- * CG_IR_EXPR_UNKNOWN nodes, ...). A call to a recognized allocation primitive
+ * literals and global variables, struct-field slots, and explicit unknowns
+ * for pointer values the analysis cannot classify (other call results,
+ * integer constants, CG_IR_EXPR_UNKNOWN nodes, ...). A call to a recognized allocation primitive
  * (cguard/ownership.h) in value position contributes a distinct
  * CG_PT_OBJECT_HEAP object per call site instead of an unknown; the remaining
  * unclassifiable values all contribute one shared CG_PT_OBJECT_UNKNOWN object
@@ -244,7 +244,8 @@ typedef enum cg_pt_object_kind {
      * a recognized allocation primitive (cguard/ownership.h), carrying the
      * borrowed allocation call in `allocation`. */
     CG_PT_OBJECT_HEAP,
-    /* Static-storage object: string literals for now, globals later. */
+    /* Static-storage object: string literals (deduplicated by text) and the
+     * storage of a global variable (carrying the variable as its subject). */
     CG_PT_OBJECT_GLOBAL,
     /* Explicit unknown target of unclassifiable pointer values. */
     CG_PT_OBJECT_UNKNOWN,
@@ -273,7 +274,8 @@ typedef struct cg_pt_node {
      * CG_PT_OBJECT_UNKNOWN. */
     cg_pt_object_kind_t object_kind;
     /* Borrowed variable: the node's own variable for CG_PT_NODE_VARIABLE
-     * nodes, the subject variable of a STACK object; NULL otherwise. */
+     * nodes, the subject variable of a STACK object or of a GLOBAL object
+     * standing for a global variable; NULL otherwise. */
     const cg_ir_variable_t *variable;
     /* Borrowed function the variable belongs to; NULL when unbound. */
     const cg_ir_function_t *function;

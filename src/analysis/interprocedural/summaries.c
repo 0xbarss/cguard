@@ -23,19 +23,26 @@
  * sources: a release operation on a variable that may hold a parameter's
  * incoming value marks the parameter released; a dereference of such a
  * variable marks it read; a store through such a variable marks it written
- * and escapes the function's own resources stored into it; an allocation
- * whose object flows to a return marks the return owned; a call site passing
- * such a variable to a consuming callee records both the forwarding (the
- * caller's parameter is released through the call) and the consumption
- * linkage (the call releases the resource the argument may reference). Calls
- * whose callee stays unknown (external names, indirect calls with an empty or
- * incomplete function-pointer may-set, unclassifiable callee expressions)
+ * and escapes the function's own resources stored into it; a store into
+ * global storage escapes the function's own resources into the global, and a
+ * store into the field slot of the function's own object records a
+ * field-escape candidate that is kept only when the base resource itself
+ * escapes; an allocation whose object flows to a return marks the return
+ * owned; a call site passing such a variable to a consuming callee records
+ * both the forwarding (the caller's parameter is released through the call)
+ * and the consumption linkage (the call releases the resource the argument
+ * may reference). Calls whose callee stays unknown (external names, indirect
+ * calls with an empty or incomplete function-pointer may-set, unclassifiable
+ * callee expressions, body-less declarations without a contract model)
  * record an unresolved call site and escape their pointer arguments — unless
  * a built-in contract model covers the callee: a contracted call's ownership
  * behavior is modeled (its release/alloc recognition happens in the ownership
  * layer), it records no unresolved call site, and arguments passed to its
  * contracted parameters neither escape nor consume (borrowed parameters only
- * read; consumed parameters are handled by the release recognition).
+ * read; consumed parameters are handled by the release recognition). A call
+ * that is also a callback registration (a function-pointer argument) escapes
+ * every argument past the contract's declarations: the registered callback
+ * can make the callee retain its arguments beyond the call.
  *
  * The state lives in a fixed bitset (one row of source bits per variable,
  * row-aligned so merges are byte-wise ORs); assignments kill the target row,
@@ -91,6 +98,16 @@ typedef enum cg_sum_fact_kind {
     /* One of the function's own resources is passed to an external or
      * unresolved callee. */
     CG_SUM_FACT_ESCAPE_EXTERNAL,
+    /* One of the function's own resources is stored into global storage
+     * (`global` names the global variable). */
+    CG_SUM_FACT_ESCAPE_GLOBAL,
+    /* One of the function's own resources is stored into the field slot of
+     * the function's own object (`base_resource` names the base, kept only
+     * when the base escapes; `field_index` names the slot). */
+    CG_SUM_FACT_ESCAPE_FIELD,
+    /* One of the function's own resources is passed to an external or
+     * unresolved callee registered with a function-pointer callback. */
+    CG_SUM_FACT_ESCAPE_CALLBACK,
     /* A call site whose callee stays unknown (explicit uncertainty). */
     CG_SUM_FACT_UNRESOLVED_CALL,
 } cg_sum_fact_kind_t;
@@ -111,8 +128,17 @@ typedef struct cg_sum_fact {
     /* CALL_RELEASE: the caller block and statement index of the call site. */
     size_t block;
     size_t stmt;
-    /* ESCAPE_EXTERNAL/UNRESOLVED_CALL: the external callee name, or NULL
-     * when the target is wholly unknown. */
+    /* ESCAPE_GLOBAL: the module index of the global variable the resource is
+     * stored into; CG_ESCAPE_NO_TARGET otherwise. */
+    size_t global;
+    /* ESCAPE_FIELD: the resource whose field slot receives the value (the
+     * base whose escape keeps the fact); CG_SUM_NO_RESOURCE otherwise. */
+    size_t base_resource;
+    /* ESCAPE_FIELD: the field slot index within the base's type;
+     * CG_ESCAPE_NO_TARGET otherwise. */
+    size_t field_index;
+    /* ESCAPE_EXTERNAL/ESCAPE_CALLBACK/UNRESOLVED_CALL: the external callee
+     * name, or NULL when the target is wholly unknown. */
     const char *external_name;
     /* UNRESOLVED_CALL: the call goes through a function pointer. */
     bool indirect;
@@ -199,8 +225,9 @@ static void cg_sum_row_clear(unsigned char *state, size_t slot, size_t row_bytes
 static bool cg_sum_fact_equal(const cg_sum_fact_t *left, const cg_sum_fact_t *right) {
     return left->kind == right->kind && left->param == right->param &&
            left->resource == right->resource && left->argument == right->argument &&
-           left->callee == right->callee && left->indirect == right->indirect &&
-           left->expr == right->expr &&
+           left->callee == right->callee && left->global == right->global &&
+           left->base_resource == right->base_resource && left->field_index == right->field_index &&
+           left->indirect == right->indirect && left->expr == right->expr &&
            cg_sum_name_equal(left->external_name, right->external_name);
 }
 
@@ -243,6 +270,19 @@ static size_t cg_sum_var_slot(const cg_ir_variable_t **vars, size_t var_count,
 
 static size_t cg_sum_find_slot(const cg_sum_analysis_t *analysis, const cg_ir_variable_t *var) {
     return cg_sum_var_slot(analysis->vars, analysis->var_count, var);
+}
+
+/* The module index of the global variable `variable`, or CG_ESCAPE_NO_TARGET
+ * when the module declares no such global. */
+static size_t cg_sum_find_global(const cg_sum_analysis_t *analysis,
+                                 const cg_ir_variable_t *variable) {
+    const cg_ir_module_t *module = analysis->solution->module;
+    for (size_t idx = 0; idx < cg_ir_module_global_count(module); idx++) {
+        if (cg_ir_module_global_at(module, idx) == variable) {
+            return idx;
+        }
+    }
+    return CG_ESCAPE_NO_TARGET;
 }
 
 /* The number of variables (parameters then locals) of `func`. */
@@ -782,14 +822,19 @@ static bool cg_sum_visit_released(size_t source, void *user) {
 }
 
 /* The recording context of an escaping resource: the anchor expression the
- * escape is recorded at, plus (out-parameter escapes) the base variable slot
- * carrying the parameter bits. */
+ * escape is recorded at, plus the mechanism-specific identity — (out-parameter
+ * escapes) the base variable slot carrying the parameter bits, (global
+ * escapes) the global variable index, (field escapes) the base resource and
+ * the field slot index, (external/callback escapes) the callee name. */
 typedef struct cg_sum_escape_context {
     cg_sum_analysis_t *analysis;
     const unsigned char *state;
     const cg_ir_expr_t *expr;
     cg_ir_span_t span;
     size_t slot;
+    size_t global;
+    size_t base_resource;
+    size_t field_index;
     const char *external_name;
 } cg_sum_escape_context_t;
 
@@ -834,6 +879,67 @@ static bool cg_sum_visit_external_escape(size_t source, void *user) {
     cg_sum_fact_t fact;
     memset(&fact, 0, sizeof(fact));
     fact.kind = CG_SUM_FACT_ESCAPE_EXTERNAL;
+    fact.resource = source - analysis->param_count;
+    fact.external_name = ctx->external_name;
+    fact.expr = ctx->expr;
+    fact.site = ctx->span;
+    return cg_sum_record_fact(analysis, &fact);
+}
+
+/* One of the function's own resources is stored into global storage: it is
+ * reachable from anywhere in the program. */
+static bool cg_sum_visit_global_escape(size_t source, void *user) {
+    cg_sum_escape_context_t *ctx = (cg_sum_escape_context_t *)user;
+    cg_sum_analysis_t *analysis = ctx->analysis;
+    if (source < analysis->param_count ||
+        source >= analysis->param_count + analysis->resources->resource_count) {
+        return true;
+    }
+    cg_sum_fact_t fact;
+    memset(&fact, 0, sizeof(fact));
+    fact.kind = CG_SUM_FACT_ESCAPE_GLOBAL;
+    fact.resource = source - analysis->param_count;
+    fact.global = ctx->global;
+    fact.expr = ctx->expr;
+    fact.site = ctx->span;
+    return cg_sum_record_fact(analysis, &fact);
+}
+
+/* One of the function's own resources is stored into the field slot of the
+ * function's own object: the fact carries the base resource's provenance —
+ * the fill keeps it only when the base itself escapes. */
+static bool cg_sum_visit_field_escape(size_t source, void *user) {
+    cg_sum_escape_context_t *ctx = (cg_sum_escape_context_t *)user;
+    cg_sum_analysis_t *analysis = ctx->analysis;
+    if (source < analysis->param_count ||
+        source >= analysis->param_count + analysis->resources->resource_count) {
+        return true;
+    }
+    cg_sum_fact_t fact;
+    memset(&fact, 0, sizeof(fact));
+    fact.kind = CG_SUM_FACT_ESCAPE_FIELD;
+    fact.resource = source - analysis->param_count;
+    fact.base_resource = ctx->base_resource;
+    fact.field_index = ctx->field_index;
+    fact.expr = ctx->expr;
+    fact.site = ctx->span;
+    return cg_sum_record_fact(analysis, &fact);
+}
+
+/* One of the function's own resources is passed to a callee that is also
+ * registered with a function-pointer callback: the callback can make the
+ * callee retain the argument past the call, so the escape does not depend on
+ * a contract's parameter declarations. */
+static bool cg_sum_visit_callback_escape(size_t source, void *user) {
+    cg_sum_escape_context_t *ctx = (cg_sum_escape_context_t *)user;
+    cg_sum_analysis_t *analysis = ctx->analysis;
+    if (source < analysis->param_count ||
+        source >= analysis->param_count + analysis->resources->resource_count) {
+        return true;
+    }
+    cg_sum_fact_t fact;
+    memset(&fact, 0, sizeof(fact));
+    fact.kind = CG_SUM_FACT_ESCAPE_CALLBACK;
     fact.resource = source - analysis->param_count;
     fact.external_name = ctx->external_name;
     fact.expr = ctx->expr;
@@ -925,6 +1031,121 @@ static bool cg_sum_record_external_escapes(cg_sum_analysis_t *analysis, const un
     return true;
 }
 
+/* True when `arg` is function-pointer shaped: a function reference, or a
+ * variable with a function-pointer binding in the function's may-set. */
+static bool cg_sum_arg_is_function_pointer(const cg_sum_analysis_t *analysis,
+                                           const cg_ir_expr_t *arg) {
+    const cg_ir_expr_t *target = cg_sum_strip_call_target(arg);
+    if (target == NULL) {
+        return false;
+    }
+    if (target->kind == CG_IR_EXPR_FUNC_REF) {
+        return true;
+    }
+    if (target->kind == CG_IR_EXPR_VAR_REF && analysis->fp_map != NULL) {
+        size_t slot = cg_sum_find_slot(analysis, target->as.var);
+        if (slot != SIZE_MAX) {
+            for (size_t idx = 0; idx < analysis->fp_map->count; idx++) {
+                if (analysis->fp_map->slots[idx] == slot) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/* True when any argument of `call` is function-pointer shaped: the callee is
+ * registered with a callback and can retain its arguments past the call. */
+static bool cg_sum_call_registers_callback(const cg_sum_analysis_t *analysis,
+                                           const cg_ir_expr_t *call) {
+    for (size_t idx = 0; idx < call->as.call.arg_count; idx++) {
+        if (cg_sum_arg_is_function_pointer(analysis, call->as.call.args[idx])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Records the callback-registration escapes: every argument of the call
+ * escapes under the CALLBACK mechanism. A registered callback can make the
+ * callee retain its arguments past the call, so the escape does not depend on
+ * a contract's parameter declarations. */
+static bool cg_sum_record_callback_escapes(cg_sum_analysis_t *analysis, const unsigned char *state,
+                                           const cg_ir_expr_t *call, const char *external_name) {
+    for (size_t arg_idx = 0; arg_idx < call->as.call.arg_count; arg_idx++) {
+        cg_sum_escape_context_t ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.analysis = analysis;
+        ctx.state = state;
+        ctx.expr = call;
+        ctx.span = call->span;
+        ctx.external_name = external_name;
+        if (!cg_sum_visit_expr(analysis, state, call->as.call.args[arg_idx],
+                               cg_sum_visit_callback_escape, &ctx, false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The contract model of a call whose targets include body-less declarations:
+ * a library model for a declared name still applies (a call to a declaration
+ * resolves to a module function that carries no body facts). `contract_name`
+ * receives the declared name, which the unresolved record and the escapes
+ * carry. Returns the contract, or NULL when no declaration is contracted. */
+static const cg_contract_t *cg_sum_declaration_contract(const cg_sum_analysis_t *analysis,
+                                                        const cg_sum_callee_t *callee,
+                                                        const char **contract_name) {
+    const cg_contract_t *contract = NULL;
+    for (size_t idx = 0; contract == NULL && idx < callee->function_count; idx++) {
+        const cg_ir_function_t *target =
+            cg_ir_module_function_at(analysis->solution->module, callee->functions[idx]);
+        if (target != NULL && target->body == NULL) {
+            contract = cg_contract_find(analysis->contracts, target->name);
+            *contract_name = target->name;
+        }
+    }
+    return contract;
+}
+
+/* True when any classified target is a body-less declaration: a declaration
+ * without a contract model is an unmodeled callee, so the call keeps its
+ * explicit uncertainty. */
+static bool cg_sum_target_unmodeled(const cg_ir_module_t *module, const cg_sum_callee_t *callee) {
+    for (size_t idx = 0; idx < callee->function_count; idx++) {
+        const cg_ir_function_t *target = cg_ir_module_function_at(module, callee->functions[idx]);
+        if (target != NULL && target->body == NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Records the explicit uncertainty and the argument escapes of a call whose
+ * callee stays unknown or contracted: the unresolved call site (when no
+ * contract model covers the call), then the escapes — every argument under
+ * the callback mechanism when the call is a callback registration, the
+ * contract-covered arguments otherwise. */
+static bool cg_sum_record_unknown_target(cg_sum_analysis_t *analysis, const unsigned char *state,
+                                         const cg_ir_expr_t *call, const cg_sum_callee_t *callee,
+                                         const cg_contract_t *contract, const char *contract_name,
+                                         bool unresolved) {
+    bool succeeded = true;
+    if (unresolved && contract == NULL) {
+        succeeded = cg_sum_record_unresolved(analysis, call, contract_name, callee->indirect);
+    }
+    if (succeeded && (unresolved || contract != NULL)) {
+        if (cg_sum_call_registers_callback(analysis, call)) {
+            succeeded = cg_sum_record_callback_escapes(analysis, state, call, contract_name);
+        } else {
+            succeeded =
+                cg_sum_record_external_escapes(analysis, state, call, contract_name, contract);
+        }
+    }
+    return succeeded;
+}
+
 /* Records the facts of `call`: the release facts of a modeled release
  * operation on the incoming values; the forwarding/consumption facts of a
  * call site passing incoming values or own resources to consuming callees
@@ -934,7 +1155,10 @@ static bool cg_sum_record_external_escapes(cg_sum_analysis_t *analysis, const un
  * model — covers an external callee: one without a module declaration or a
  * call to a declaration (which carries no body facts). The call records no
  * unresolved call site (its ownership behavior is modeled) and its contracted
- * parameters keep their arguments from escaping. */
+ * parameters keep their arguments from escaping — unless the call is also a
+ * callback registration (a function-pointer argument), where every argument
+ * escapes. A target that is a body-less declaration without a contract model
+ * is an unmodeled callee: the call keeps its explicit uncertainty. */
 static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned char *state,
                                     const cg_ir_expr_t *call) {
     cg_resource_alloc_kind_t alloc_kind;
@@ -964,42 +1188,97 @@ static bool cg_sum_record_call_site(cg_sum_analysis_t *analysis, const unsigned 
         callee.external_name != NULL ? cg_contract_find(analysis->contracts, callee.external_name)
                                      : NULL;
     const char *contract_name = callee.external_name;
-    /* A call to a declaration resolves to a module function that carries no
-     * body facts; a library model for the name still applies to it. */
     if (contract == NULL && !unresolved) {
-        for (size_t idx = 0; contract == NULL && idx < callee.function_count; idx++) {
-            const cg_ir_function_t *target =
-                cg_ir_module_function_at(analysis->solution->module, callee.functions[idx]);
-            if (target != NULL && target->body == NULL) {
-                contract = cg_contract_find(analysis->contracts, target->name);
-                contract_name = target->name;
-            }
+        contract = cg_sum_declaration_contract(analysis, &callee, &contract_name);
+        if (contract == NULL) {
+            unresolved = cg_sum_target_unmodeled(analysis->solution->module, &callee);
         }
     }
     bool succeeded = true;
     for (size_t idx = 0; succeeded && idx < callee.function_count; idx++) {
         succeeded = cg_sum_record_consumption(analysis, state, call, callee.functions[idx]);
     }
-    if (succeeded && unresolved && contract == NULL) {
-        succeeded = cg_sum_record_unresolved(analysis, call, callee.external_name, callee.indirect);
-    }
-    if (succeeded && (unresolved || contract != NULL)) {
-        succeeded = cg_sum_record_external_escapes(analysis, state, call, contract_name, contract);
-    }
+    succeeded = succeeded && cg_sum_record_unknown_target(analysis, state, call, &callee, contract,
+                                                          contract_name, unresolved);
     cg_sum_callee_free(&callee);
     return succeeded;
+}
+
+/* A direct store into global storage (`g = v`): the function's own resources
+ * stored into the global escape — the global is reachable from anywhere in
+ * the program. The global is not a local of the function, so the store has
+ * no row to bind; only the escape is recorded. */
+static bool cg_sum_record_global_store(cg_sum_analysis_t *analysis, const unsigned char *state,
+                                       const cg_ir_expr_t *target, const cg_ir_expr_t *value,
+                                       cg_ir_span_t site) {
+    const cg_ir_variable_t *base = cg_sum_base_variable(target);
+    size_t global = base != NULL ? cg_sum_find_global(analysis, base) : CG_ESCAPE_NO_TARGET;
+    if (global == CG_ESCAPE_NO_TARGET) {
+        return true;
+    }
+    cg_sum_escape_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.analysis = analysis;
+    ctx.state = state;
+    ctx.expr = target;
+    ctx.span = site;
+    ctx.global = global;
+    return cg_sum_visit_expr(analysis, state, value, cg_sum_visit_global_escape, &ctx, false);
+}
+
+/* A store into the field slot of the function's own object (a FIELD-shaped
+ * target whose base may hold one of the function's own resources): the
+ * stored value's resources escape into the slot. One fact per (base, value)
+ * resource pair — the fill keeps a fact only when its base itself escapes,
+ * because a field slot dies with its base. */
+static bool cg_sum_record_field_store(cg_sum_analysis_t *analysis, const unsigned char *state,
+                                      const cg_ir_expr_t *target, const cg_ir_expr_t *value,
+                                      cg_ir_span_t site) {
+    if (target == NULL || target->kind != CG_IR_EXPR_FIELD) {
+        return true;
+    }
+    size_t slot = cg_sum_find_slot(analysis, cg_sum_base_variable(target));
+    if (slot == SIZE_MAX) {
+        return true;
+    }
+    bool recorded = true;
+    for (size_t resource = 0; resource < analysis->resources->resource_count && recorded;
+         resource++) {
+        if (!cg_sum_row_get(state, slot, analysis->param_count + resource, analysis->row_bytes)) {
+            continue;
+        }
+        cg_sum_escape_context_t ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.analysis = analysis;
+        ctx.state = state;
+        ctx.expr = target;
+        ctx.span = site;
+        ctx.base_resource = resource;
+        ctx.field_index = target->as.field.field_index;
+        recorded =
+            cg_sum_visit_expr(analysis, state, value, cg_sum_visit_field_escape, &ctx, false);
+    }
+    return recorded;
 }
 
 /* Records the out-parameter facts of a store through a pointer/field/index:
  * the parameters whose incoming value the base may hold are written through,
  * and the function's own resources stored into the object escape through
- * those parameters. */
+ * those parameters. A store into global storage escapes the function's own
+ * resources into the global; a store into the field slot of the function's
+ * own object records the field-escape candidates (see
+ * cg_sum_record_field_store). */
 static bool cg_sum_record_store(cg_sum_analysis_t *analysis, const unsigned char *state,
                                 const cg_ir_expr_t *target, const cg_ir_expr_t *value,
                                 cg_ir_span_t site) {
     const cg_ir_variable_t *base = cg_sum_base_variable(target);
     if (base == NULL) {
         return true;
+    }
+    if (cg_sum_find_global(analysis, base) != CG_ESCAPE_NO_TARGET) {
+        /* A store through a global object (`g->f = v`) escapes into the
+         * global storage just like a direct store. */
+        return cg_sum_record_global_store(analysis, state, target, value, site);
     }
     size_t slot = cg_sum_find_slot(analysis, base);
     if (slot == SIZE_MAX) {
@@ -1022,7 +1301,7 @@ static bool cg_sum_record_store(cg_sum_analysis_t *analysis, const unsigned char
         }
     }
     if (!through_param) {
-        return true;
+        return cg_sum_record_field_store(analysis, state, target, value, site);
     }
     cg_sum_escape_context_t ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -1038,6 +1317,33 @@ static bool cg_sum_record_store(cg_sum_analysis_t *analysis, const unsigned char
 
 static void cg_sum_walk_expr(cg_sum_analysis_t *analysis, const unsigned char *state,
                              const cg_ir_expr_t *expr);
+static void cg_sum_set_row_from_expr(cg_sum_analysis_t *analysis, unsigned char *state, size_t slot,
+                                     const cg_ir_expr_t *expr);
+
+/* Records the facts of one assignment: a store into global storage escapes
+ * the function's own resources stored into it (the global is not a local, so
+ * there is no row to bind); a plain-variable target binds a new value; a
+ * store through a pointer is an out-parameter/field effect, not a row
+ * assignment. */
+static void cg_sum_walk_assign(cg_sum_analysis_t *analysis, unsigned char *state,
+                               const cg_ir_stmt_t *stmt) {
+    cg_sum_walk_expr(analysis, state, stmt->as.assign.target);
+    cg_sum_walk_expr(analysis, state, stmt->as.assign.value);
+    if (stmt->as.assign.target != NULL && stmt->as.assign.target->kind == CG_IR_EXPR_VAR_REF) {
+        if (cg_sum_find_global(analysis, stmt->as.assign.target->as.var) != CG_ESCAPE_NO_TARGET) {
+            (void)cg_sum_record_global_store(analysis, state, stmt->as.assign.target,
+                                             stmt->as.assign.value, stmt->span);
+            return;
+        }
+        size_t slot = cg_sum_find_slot(analysis, stmt->as.assign.target->as.var);
+        if (slot != SIZE_MAX) {
+            cg_sum_set_row_from_expr(analysis, state, slot, stmt->as.assign.value);
+        }
+        return;
+    }
+    (void)cg_sum_record_store(analysis, state, stmt->as.assign.target, stmt->as.assign.value,
+                              stmt->span);
+}
 
 /* Walks a call expression: records the call-site facts, then descends into
  * the callee and the arguments (nested calls and uses inside arguments are
@@ -1224,22 +1530,9 @@ static void cg_sum_walk_stmt(cg_sum_analysis_t *analysis, unsigned char *state, 
         }
         return;
     }
-    case CG_IR_STMT_ASSIGN: {
-        cg_sum_walk_expr(analysis, state, stmt->as.assign.target);
-        cg_sum_walk_expr(analysis, state, stmt->as.assign.value);
-        if (stmt->as.assign.target != NULL && stmt->as.assign.target->kind == CG_IR_EXPR_VAR_REF) {
-            /* Only a plain-variable target binds a new value; a store through
-             * a pointer is an out-parameter effect, not a row assignment. */
-            size_t slot = cg_sum_find_slot(analysis, stmt->as.assign.target->as.var);
-            if (slot != SIZE_MAX) {
-                cg_sum_set_row_from_expr(analysis, state, slot, stmt->as.assign.value);
-            }
-        } else {
-            (void)cg_sum_record_store(analysis, state, stmt->as.assign.target,
-                                      stmt->as.assign.value, stmt->span);
-        }
+    case CG_IR_STMT_ASSIGN:
+        cg_sum_walk_assign(analysis, state, stmt);
         return;
-    }
     case CG_IR_STMT_EXPR:
         cg_sum_walk_expr(analysis, state, stmt->as.expr_stmt.expr);
         return;
@@ -1975,12 +2268,38 @@ static bool cg_sum_fill_return_facts(cg_sum_analysis_t *analysis,
     return true;
 }
 
+/* True when an escape fact other than a field escape names `resource` as the
+ * escaping resource: the base set the field-escape candidates are filtered
+ * against. */
+static bool cg_sum_resource_escapes(const cg_sum_analysis_t *analysis, size_t resource) {
+    for (size_t idx = 0; idx < analysis->fact_count; idx++) {
+        const cg_sum_fact_t *fact = &analysis->facts[idx];
+        if (fact->resource != resource) {
+            continue;
+        }
+        if (fact->kind == CG_SUM_FACT_RETURN || fact->kind == CG_SUM_FACT_ESCAPE_OUT_PARAM ||
+            fact->kind == CG_SUM_FACT_ESCAPE_EXTERNAL || fact->kind == CG_SUM_FACT_ESCAPE_GLOBAL ||
+            fact->kind == CG_SUM_FACT_ESCAPE_CALLBACK) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Fills the escape list: the return evidence with a named resource (the
  * function's own allocations that leave with the caller), the out-parameter
- * stores, and the external-call argument escapes, in recording order. */
+ * stores, the external-call and callback argument escapes, the global
+ * stores, and the field stores whose base escapes, in recording order. A
+ * field-escape candidate whose base does not escape is dropped: a field slot
+ * dies with its base, so a base that stays inside the function keeps the
+ * stored value's leak finding. */
 static bool cg_sum_fill_escapes(cg_sum_analysis_t *analysis, cg_sum_function_summary_t *summary) {
     for (size_t idx = 0; idx < analysis->fact_count; idx++) {
         const cg_sum_fact_t *fact = &analysis->facts[idx];
+        if (fact->kind == CG_SUM_FACT_ESCAPE_FIELD &&
+            !cg_sum_resource_escapes(analysis, fact->base_resource)) {
+            continue;
+        }
         cg_escape_record_t record;
         memset(&record, 0, sizeof(record));
         if (fact->kind == CG_SUM_FACT_RETURN && fact->resource != CG_SUM_NO_RESOURCE) {
@@ -1997,6 +2316,25 @@ static bool cg_sum_fill_escapes(cg_sum_analysis_t *analysis, cg_sum_function_sum
             record.anchor = fact->expr;
         } else if (fact->kind == CG_SUM_FACT_ESCAPE_EXTERNAL) {
             record.mechanism = CG_ESCAPE_MECHANISM_EXTERNAL_CALL;
+            record.resource = fact->resource;
+            record.target = CG_ESCAPE_NO_TARGET;
+            record.callee_name = fact->external_name;
+            record.site = fact->site;
+            record.anchor = fact->expr;
+        } else if (fact->kind == CG_SUM_FACT_ESCAPE_GLOBAL) {
+            record.mechanism = CG_ESCAPE_MECHANISM_GLOBAL;
+            record.resource = fact->resource;
+            record.target = fact->global;
+            record.site = fact->site;
+            record.anchor = fact->expr;
+        } else if (fact->kind == CG_SUM_FACT_ESCAPE_FIELD) {
+            record.mechanism = CG_ESCAPE_MECHANISM_FIELD;
+            record.resource = fact->resource;
+            record.target = fact->field_index;
+            record.site = fact->site;
+            record.anchor = fact->expr;
+        } else if (fact->kind == CG_SUM_FACT_ESCAPE_CALLBACK) {
+            record.mechanism = CG_ESCAPE_MECHANISM_CALLBACK;
             record.resource = fact->resource;
             record.target = CG_ESCAPE_NO_TARGET;
             record.callee_name = fact->external_name;

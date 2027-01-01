@@ -304,6 +304,17 @@ static cg_ir_function_t *cg_find_module_function(cg_lower_ctx_t *ctx, const char
 
 static cg_ir_expr_t *cg_lower_expr(const cg_ast_expr_t *ast_expr, cg_lower_ctx_t *ctx);
 
+/* The module global with `name`, or NULL when the module declares none. */
+static const cg_ir_variable_t *cg_lower_find_global(cg_lower_ctx_t *ctx, const char *name) {
+    for (size_t idx = 0; idx < cg_ir_module_global_count(ctx->module); idx++) {
+        const cg_ir_variable_t *global = cg_ir_module_global_at(ctx->module, idx);
+        if (global != NULL && global->name != NULL && strcmp(global->name, name) == 0) {
+            return global;
+        }
+    }
+    return NULL;
+}
+
 static cg_ir_expr_t *cg_lower_var_ref(const cg_ast_expr_t *ast_expr, cg_ir_span_t span,
                                       cg_lower_ctx_t *ctx) {
     const char *name = ast_expr->as.var_ref.name;
@@ -312,7 +323,13 @@ static cg_ir_expr_t *cg_lower_var_ref(const cg_ast_expr_t *ast_expr, cg_ir_span_
         if (variable != NULL) {
             return cg_ir_expr_var_ref(ctx->module, variable, span);
         }
-        /* Names outside the lexical scope (e.g., globals) stay unknown. */
+        /* A name outside the lexical scope resolves to the module's global of
+         * that name (locals shadow globals); only names the module never
+         * declares stay unknown. */
+        const cg_ir_variable_t *global = cg_lower_find_global(ctx, name);
+        if (global != NULL) {
+            return cg_ir_expr_var_ref(ctx->module, global, span);
+        }
         return cg_ir_expr_unknown(ctx->module, span);
     }
     cg_ir_function_t *function = cg_find_module_function(ctx, name);
@@ -850,6 +867,31 @@ static bool cg_lower_function(const cg_ast_function_t *ast_function, cg_lower_ct
     return !ctx->failed;
 }
 
+/* Lowers the unit's file-scope variables into the module's globals, in
+ * source order, before any function body (bodies reference the globals). A
+ * global's initial value is not modeled: only in-function assignments carry
+ * values into the analysis. */
+static void cg_lower_globals(const cg_frontend_unit_t *unit, cg_lower_ctx_t *ctx) {
+    for (size_t idx = 0; idx < unit->global_count && !ctx->failed; idx++) {
+        const cg_ast_variable_t *ast_variable = unit->globals[idx];
+        if (ast_variable == NULL) {
+            continue;
+        }
+        const cg_ir_type_t *type = cg_lower_type(ast_variable->type, ctx);
+        if (type == NULL) {
+            ctx->failed = true;
+            break;
+        }
+        cg_ir_span_t span = cg_lower_span(&ast_variable->span, ctx);
+        cg_ir_variable_t *variable =
+            cg_ir_variable_new(ctx->module, ast_variable->name, type, span);
+        if (variable == NULL || !cg_ir_module_add_global(ctx->module, variable)) {
+            ctx->failed = true;
+            break;
+        }
+    }
+}
+
 bool cg_frontend_lower_unit(const cg_frontend_unit_t *unit, cg_ir_module_t *module, char *err_buf,
                             size_t err_buf_size) {
     if (unit == NULL || module == NULL) {
@@ -861,6 +903,7 @@ bool cg_frontend_lower_unit(const cg_frontend_unit_t *unit, cg_ir_module_t *modu
     memset(&ctx, 0, sizeof(ctx));
     ctx.module = module;
 
+    cg_lower_globals(unit, &ctx);
     for (size_t idx = 0; idx < unit->function_count && !ctx.failed; idx++) {
         if (!cg_lower_function(unit->functions[idx], &ctx)) {
             ctx.failed = true;

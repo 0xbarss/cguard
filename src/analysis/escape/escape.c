@@ -71,6 +71,12 @@ const char *cg_escape_mechanism_name(cg_escape_mechanism_t mechanism) {
         return "out-parameter";
     case CG_ESCAPE_MECHANISM_EXTERNAL_CALL:
         return "external call";
+    case CG_ESCAPE_MECHANISM_GLOBAL:
+        return "global";
+    case CG_ESCAPE_MECHANISM_FIELD:
+        return "struct field";
+    case CG_ESCAPE_MECHANISM_CALLBACK:
+        return "callback";
     }
     return "unknown";
 }

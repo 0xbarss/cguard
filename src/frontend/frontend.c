@@ -29,6 +29,8 @@ void cg_frontend_unit_init(cg_frontend_unit_t *unit) {
     unit->symbol_count = 0;
     unit->functions = NULL;
     unit->function_count = 0;
+    unit->globals = NULL;
+    unit->global_count = 0;
     unit->diagnostics = NULL;
     unit->diagnostic_count = 0;
     unit->has_errors = false;
@@ -48,6 +50,12 @@ void cg_frontend_unit_free(cg_frontend_unit_t *unit) {
     cg_frontend_function_array_free(unit->functions, unit->function_count);
     unit->functions = NULL;
     unit->function_count = 0;
+    for (size_t idx = 0; idx < unit->global_count; ++idx) {
+        cg_frontend_ast_variable_free(unit->globals[idx]);
+    }
+    free((void *)unit->globals);
+    unit->globals = NULL;
+    unit->global_count = 0;
     for (size_t idx = 0; idx < unit->diagnostic_count; ++idx) {
         free(unit->diagnostics[idx].message);
         cg_frontend_source_loc_free(&unit->diagnostics[idx].location);

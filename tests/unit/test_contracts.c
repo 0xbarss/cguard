@@ -11,14 +11,16 @@
 /*
  * Built-in contract model tests: the standard-library lookups pin the
  * ownership facts the analyses act upon — the allocation primitives return
- * owned, free consumes its parameter, the library models (strdup, fopen,
- * fclose, memcpy, memmove) carry their documented behavior, and every name
- * without a model stays unresolved.
+ * owned, free consumes its parameter, the library models (strdup, strndup,
+ * aligned_alloc, fopen, fclose, memcpy, memmove) carry their documented
+ * behavior, and every name without a model stays unresolved.
  *
  * The registry tests pin the user-contract overlay: a NULL or empty registry
  * consults the built-in models alone, a user contract is found by its exact
- * name, a user contract replaces the built-in model of the same name, and the
- * registry owns its copies so the configuration document can be freed first.
+ * name, a user contract replaces the built-in model of the same name, the
+ * registry owns its copies so the configuration document can be freed first,
+ * and allocator families beyond the built-ins (arenas, pools) are modeled
+ * through the registry.
  */
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
@@ -82,6 +84,26 @@ static int test_library_allocators(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, strdup_contract->parameters[0].index == 0);
     CG_TEST_ASSERT(runner, strdup_contract->parameters[0].behavior == CG_CONTRACT_PARAM_BORROW);
 
+    const cg_contract_t *strndup_contract = cg_contract_find_builtin("strndup");
+    CG_TEST_ASSERT(runner, strndup_contract != NULL);
+    if (strndup_contract == NULL) {
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, strndup_contract->has_return);
+    CG_TEST_ASSERT(runner, strndup_contract->return_behavior == CG_CONTRACT_RETURN_OWNED);
+    CG_TEST_ASSERT(runner, strndup_contract->parameter_count == 1);
+    CG_TEST_ASSERT(runner, strndup_contract->parameters[0].index == 0);
+    CG_TEST_ASSERT(runner, strndup_contract->parameters[0].behavior == CG_CONTRACT_PARAM_BORROW);
+
+    const cg_contract_t *aligned_contract = cg_contract_find_builtin("aligned_alloc");
+    CG_TEST_ASSERT(runner, aligned_contract != NULL);
+    if (aligned_contract == NULL) {
+        return 1;
+    }
+    CG_TEST_ASSERT(runner, aligned_contract->has_return);
+    CG_TEST_ASSERT(runner, aligned_contract->return_behavior == CG_CONTRACT_RETURN_OWNED);
+    CG_TEST_ASSERT(runner, aligned_contract->parameter_count == 0);
+
     const cg_contract_t *fopen_contract = cg_contract_find_builtin("fopen");
     CG_TEST_ASSERT(runner, fopen_contract != NULL);
     if (fopen_contract == NULL) {
@@ -89,6 +111,34 @@ static int test_library_allocators(cg_test_runner_t *runner) {
     }
     CG_TEST_ASSERT(runner, fopen_contract->has_return);
     CG_TEST_ASSERT(runner, fopen_contract->return_behavior == CG_CONTRACT_RETURN_OWNED);
+    return 0;
+}
+
+/* Allocator families beyond the built-ins (arenas, pools) are user-contract
+ * territory: the registry models them like any library model. */
+static int test_registry_allocator_family(cg_test_runner_t *runner) {
+    cg_contract_registry_t *registry =
+        registry_from_text("[functions.arena_alloc]\n"
+                           "return = \"owned\"\n"
+                           "\n"
+                           "[functions.pool_release]\n"
+                           "parameters = [{ index = 0, behavior = \"consume\" }]\n");
+    CG_TEST_ASSERT(runner, registry != NULL);
+    if (registry == NULL) {
+        return 1;
+    }
+    const cg_contract_t *arena = cg_contract_find(registry, "arena_alloc");
+    CG_TEST_ASSERT(runner, arena != NULL && arena->has_return);
+    CG_TEST_ASSERT(runner, arena != NULL && arena->return_behavior == CG_CONTRACT_RETURN_OWNED);
+    const cg_contract_t *pool = cg_contract_find(registry, "pool_release");
+    CG_TEST_ASSERT(runner, pool != NULL && pool->parameter_count == 1);
+    CG_TEST_ASSERT(runner,
+                   pool != NULL && pool->parameters[0].behavior == CG_CONTRACT_PARAM_CONSUME);
+    /* Family names are not built-ins: without the registry they stay
+     * unresolved. */
+    CG_TEST_ASSERT(runner, cg_contract_find_builtin("arena_alloc") == NULL);
+    CG_TEST_ASSERT(runner, cg_contract_find_builtin("pool_release") == NULL);
+    cg_contract_registry_free(registry);
     return 0;
 }
 
@@ -213,6 +263,7 @@ int main(void) {
     CG_TEST_RUN(&runner, test_allocation_primitives);
     CG_TEST_RUN(&runner, test_release_primitive);
     CG_TEST_RUN(&runner, test_library_allocators);
+    CG_TEST_RUN(&runner, test_registry_allocator_family);
     CG_TEST_RUN(&runner, test_library_releaser);
     CG_TEST_RUN(&runner, test_borrow_models);
     CG_TEST_RUN(&runner, test_registry_null_and_empty);

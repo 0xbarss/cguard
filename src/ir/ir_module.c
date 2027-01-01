@@ -436,6 +436,7 @@ void cg_ir_module_free(cg_ir_module_t *module) {
     cg_ir_pool_free(&module->exprs);
     cg_ir_pool_free(&module->stmts);
     cg_ir_pool_free(&module->variables);
+    free((void *)module->globals);
     cg_ir_pool_free(&module->functions);
     cg_ir_pool_free(&module->strings);
     free(module);
@@ -453,4 +454,40 @@ cg_ir_function_t *cg_ir_module_function_at(const cg_ir_module_t *module, size_t 
         return NULL;
     }
     return (cg_ir_function_t *)module->functions.items[index];
+}
+
+bool cg_ir_module_add_global(cg_ir_module_t *module, cg_ir_variable_t *variable) {
+    if (module == NULL || variable == NULL) {
+        return false;
+    }
+    if (module->global_count == module->global_capacity) {
+        size_t new_capacity = module->global_capacity == 0 ? 8 : module->global_capacity * 2;
+        if (new_capacity < module->global_capacity ||
+            new_capacity > SIZE_MAX / sizeof(*module->globals)) {
+            return false;
+        }
+        cg_ir_variable_t **grown =
+            (cg_ir_variable_t **)realloc((void *)module->globals, new_capacity * sizeof(*grown));
+        if (grown == NULL) {
+            return false;
+        }
+        module->globals = grown;
+        module->global_capacity = new_capacity;
+    }
+    module->globals[module->global_count++] = variable;
+    return true;
+}
+
+size_t cg_ir_module_global_count(const cg_ir_module_t *module) {
+    if (module == NULL) {
+        return 0;
+    }
+    return module->global_count;
+}
+
+const cg_ir_variable_t *cg_ir_module_global_at(const cg_ir_module_t *module, size_t index) {
+    if (module == NULL || index >= module->global_count) {
+        return NULL;
+    }
+    return module->globals[index];
 }

@@ -330,6 +330,51 @@ static int test_flow_straight_line_kill(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* Global storage flows through the engine like any variable: the store into
+ * the global captures the target, and a later store kills the previous one. */
+static int test_flow_global_store_kill(cg_test_runner_t *runner) {
+    flow_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_a = add_local(&env, func, "a", env.int_type, 2);
+    cg_ir_variable_t *var_b = add_local(&env, func, "b", env.int_type, 2);
+    cg_ir_variable_t *var_p = add_local(&env, func, "p", env.ptr_type, 2);
+    cg_ir_variable_t *global_g = cg_ir_variable_new(env.module, "g", env.ptr_type, span_on_line(1));
+    CG_TEST_ASSERT(runner, func != NULL && var_a != NULL && var_b != NULL && var_p != NULL &&
+                               global_g != NULL);
+    CG_TEST_ASSERT(runner, cg_ir_module_add_global(env.module, global_g));
+
+    /* p = &a; g = p; p = &b; g = p; */
+    cg_ir_stmt_t *stmt_one =
+        assign(&env, var_ref(&env, var_p, 3), addr_of(&env, var_ref(&env, var_a, 3), 3), 3);
+    cg_ir_stmt_t *stmt_two = assign(&env, var_ref(&env, global_g, 4), var_ref(&env, var_p, 4), 4);
+    cg_ir_stmt_t *stmt_three =
+        assign(&env, var_ref(&env, var_p, 5), addr_of(&env, var_ref(&env, var_b, 5), 5), 5);
+    cg_ir_stmt_t *stmt_four = assign(&env, var_ref(&env, global_g, 6), var_ref(&env, var_p, 6), 6);
+    CG_TEST_ASSERT(runner,
+                   stmt_one != NULL && stmt_two != NULL && stmt_three != NULL && stmt_four != NULL);
+    cg_ir_stmt_t *body[4] = {stmt_one, stmt_two, stmt_three, stmt_four};
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 4, 3)));
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, func));
+
+    cg_pt_flow_solution_t *solution =
+        cg_pt_solve_flow(env.module, env_cfg_view(&env), env.cfg_count, NULL);
+    CG_TEST_ASSERT(runner, solution != NULL);
+    const cg_cfg_t *cfg = env.cfgs[0];
+    size_t object_a = flow_object_of(solution, var_a);
+    size_t object_b = flow_object_of(solution, var_b);
+    const cg_pt_node_t *node_g = flow_var_node(solution, global_g);
+    CG_TEST_ASSERT(runner,
+                   object_a != CG_PT_NO_INDEX && object_b != CG_PT_NO_INDEX && node_g != NULL);
+    const cg_pt_set_t *set_g = cg_pt_flow_points_to_at(solution, node_g, cfg->exit);
+    /* The second store killed the global's first value. */
+    CG_TEST_ASSERT(runner, set_only(set_g, object_b));
+
+    cg_pt_flow_solution_free(solution);
+    env_free(&env);
+    return 0;
+}
+
 /* Loops merge at the header: `p = &a; while (c) { p = &b; }` ends with
  * p -> {a, b}. */
 static int test_flow_loop_merge(cg_test_runner_t *runner) {
@@ -686,6 +731,7 @@ int main(void) {
     CG_TEST_RUN(&runner, test_empty_module);
     CG_TEST_RUN(&runner, test_flow_reassignment_paths);
     CG_TEST_RUN(&runner, test_flow_straight_line_kill);
+    CG_TEST_RUN(&runner, test_flow_global_store_kill);
     CG_TEST_RUN(&runner, test_flow_loop_merge);
     CG_TEST_RUN(&runner, test_flow_load_before_store);
     CG_TEST_RUN(&runner, test_flow_field_branch_merge);

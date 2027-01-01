@@ -83,18 +83,34 @@ static size_t cg_pt_variable_node(cg_pt_scan_t *scan, const cg_ir_variable_t *va
     return node != NULL ? node->index : CG_PT_NO_INDEX;
 }
 
-/* Returns the STACK object of `variable`, creating it on first use. */
+/* True when `variable` is one of the module's globals. */
+static bool cg_pt_is_global_variable(const cg_pt_solution_t *solution,
+                                     const cg_ir_variable_t *variable) {
+    const cg_ir_module_t *module = solution->module;
+    for (size_t idx = 0; idx < cg_ir_module_global_count(module); idx++) {
+        if (cg_ir_module_global_at(module, idx) == variable) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Returns the storage object of `variable`, creating it on first use: the
+ * static-storage GLOBAL object for a module global (deduplicated by the
+ * variable), the STACK object for a parameter or local. */
 static size_t cg_pt_variable_object(cg_pt_scan_t *scan, const cg_ir_variable_t *variable) {
     cg_pt_solution_t *solution = scan->builder->solution;
+    cg_pt_object_kind_t kind =
+        cg_pt_is_global_variable(solution, variable) ? CG_PT_OBJECT_GLOBAL : CG_PT_OBJECT_STACK;
     for (size_t idx = 0; idx < solution->node_count; idx++) {
         cg_pt_node_t *node = &solution->nodes[idx];
-        if (node->kind == CG_PT_NODE_OBJECT && node->object_kind == CG_PT_OBJECT_STACK &&
+        if (node->kind == CG_PT_NODE_OBJECT && node->object_kind == kind &&
             node->variable == variable) {
             return node->index;
         }
     }
-    cg_pt_node_t *node = cg_pt_push_node(scan->builder, CG_PT_NODE_OBJECT, CG_PT_OBJECT_STACK,
-                                         variable, scan->function, variable->name);
+    cg_pt_node_t *node = cg_pt_push_node(scan->builder, CG_PT_NODE_OBJECT, kind, variable,
+                                         scan->function, variable->name);
     return node != NULL ? node->index : CG_PT_NO_INDEX;
 }
 

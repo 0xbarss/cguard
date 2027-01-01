@@ -26,13 +26,14 @@ typedef struct ir_test_env {
     cg_ir_module_t *module;
 } ir_test_env_t;
 
-static int setup_ir_env(cg_test_runner_t *runner, ir_test_env_t *env) {
+static int setup_ir_env_named(cg_test_runner_t *runner, ir_test_env_t *env,
+                              const char *fixture_name) {
     char fixture_path[512];
-    (void)snprintf(fixture_path, sizeof(fixture_path), "%s/frontend_ir_sample.c",
-                   CGUARD_TEST_FIXTURES_DIR);
+    (void)snprintf(fixture_path, sizeof(fixture_path), "%s/%s", CGUARD_TEST_FIXTURES_DIR,
+                   fixture_name);
 
     const char *args[] = {
-        "cc", "-std=c17", "-Wall", "-Wextra", "-c", "-o", "frontend_ir_sample.o", fixture_path,
+        "cc", "-std=c17", "-Wall", "-Wextra", "-c", "-o", "frontend_sample.o", fixture_path,
     };
     cg_translation_unit_t trans_unit = {
         .file = fixture_path,
@@ -53,6 +54,10 @@ static int setup_ir_env(cg_test_runner_t *runner, ir_test_env_t *env) {
     CG_TEST_ASSERT(runner,
                    cg_frontend_lower_unit(&env->unit, env->module, err_buf, sizeof(err_buf)));
     return 0;
+}
+
+static int setup_ir_env(cg_test_runner_t *runner, ir_test_env_t *env) {
+    return setup_ir_env_named(runner, env, "frontend_ir_sample.c");
 }
 
 static void teardown_ir_env(ir_test_env_t *env) {
@@ -109,6 +114,75 @@ static int test_lower_fixture_overview(cg_test_runner_t *runner) {
                                strstr(clamp->span.begin.file, "frontend_ir_sample.c") != NULL);
     cg_ir_function_t *unsupported = find_function(env.module, "unsupported_demo");
     CG_TEST_ASSERT(runner, unsupported != NULL && unsupported->span.begin.line == 83);
+
+    teardown_ir_env(&env);
+    return 0;
+}
+
+static int test_lower_globals(cg_test_runner_t *runner) {
+    ir_test_env_t env;
+    if (setup_ir_env_named(runner, &env, "frontend_globals_sample.c") != 0) {
+        return 1;
+    }
+
+    CG_TEST_ASSERT_EQ_INT(runner, 3, (int)cg_ir_module_function_count(env.module));
+    CG_TEST_ASSERT_EQ_INT(runner, 2, (int)cg_ir_module_global_count(env.module));
+    const cg_ir_variable_t *counter = cg_ir_module_global_at(env.module, 0);
+    const cg_ir_variable_t *buffer = cg_ir_module_global_at(env.module, 1);
+    CG_TEST_ASSERT(runner, counter != NULL && counter->name != NULL &&
+                               strcmp(counter->name, "shared_counter") == 0);
+    CG_TEST_ASSERT(runner, buffer != NULL && buffer->name != NULL &&
+                               strcmp(buffer->name, "shared_buffer") == 0);
+    CG_TEST_ASSERT(runner, counter != NULL && counter->type != NULL &&
+                               counter->type->kind == CG_IR_TYPE_INTEGER);
+    CG_TEST_ASSERT(runner, buffer != NULL && buffer->type != NULL &&
+                               buffer->type->kind == CG_IR_TYPE_POINTER);
+
+    /* In-body references resolve to the global, not to unknown. */
+    cg_ir_function_t *bump = find_function(env.module, "bump_counter");
+    CG_TEST_ASSERT(runner, bump != NULL && bump->body != NULL &&
+                               bump->body->kind == CG_IR_STMT_BLOCK &&
+                               bump->body->as.block.count == 2);
+    if (bump != NULL && bump->body != NULL && bump->body->as.block.count == 2) {
+        cg_ir_stmt_t *assign = bump->body->as.block.stmts[0];
+        CG_TEST_ASSERT(runner, assign->kind == CG_IR_STMT_ASSIGN &&
+                                   assign->as.assign.target != NULL &&
+                                   assign->as.assign.target->kind == CG_IR_EXPR_VAR_REF &&
+                                   assign->as.assign.target->as.var == counter);
+        cg_ir_stmt_t *ret = bump->body->as.block.stmts[1];
+        CG_TEST_ASSERT(runner, ret->kind == CG_IR_STMT_RETURN && ret->as.ret.value != NULL &&
+                                   ret->as.ret.value->kind == CG_IR_EXPR_VAR_REF &&
+                                   ret->as.ret.value->as.var == counter);
+    }
+
+    /* A local shadows a global of the same name. */
+    cg_ir_function_t *shadow = find_function(env.module, "shadow_counter");
+    CG_TEST_ASSERT(runner, shadow != NULL && shadow->body != NULL &&
+                               shadow->body->kind == CG_IR_STMT_BLOCK &&
+                               shadow->body->as.block.count == 2);
+    if (shadow != NULL && shadow->body != NULL && shadow->body->as.block.count == 2) {
+        cg_ir_stmt_t *decl = shadow->body->as.block.stmts[0];
+        cg_ir_stmt_t *ret = shadow->body->as.block.stmts[1];
+        CG_TEST_ASSERT(runner, decl->kind == CG_IR_STMT_DECL && decl->as.decl.variable != NULL &&
+                                   decl->as.decl.variable != counter);
+        CG_TEST_ASSERT(runner, ret->kind == CG_IR_STMT_RETURN && ret->as.ret.value != NULL &&
+                                   ret->as.ret.value->kind == CG_IR_EXPR_VAR_REF &&
+                                   ret->as.ret.value->as.var != counter &&
+                                   ret->as.ret.value->as.var == decl->as.decl.variable);
+    }
+
+    /* A store into the global targets the global variable. */
+    cg_ir_function_t *store = find_function(env.module, "store_buffer");
+    CG_TEST_ASSERT(runner, store != NULL && store->body != NULL &&
+                               store->body->kind == CG_IR_STMT_BLOCK &&
+                               store->body->as.block.count == 1);
+    if (store != NULL && store->body != NULL && store->body->as.block.count == 1) {
+        cg_ir_stmt_t *assign = store->body->as.block.stmts[0];
+        CG_TEST_ASSERT(runner, assign->kind == CG_IR_STMT_ASSIGN &&
+                                   assign->as.assign.target != NULL &&
+                                   assign->as.assign.target->kind == CG_IR_EXPR_VAR_REF &&
+                                   assign->as.assign.target->as.var == buffer);
+    }
 
     teardown_ir_env(&env);
     return 0;
@@ -604,6 +678,7 @@ static int test_lower_empty_unit(cg_test_runner_t *runner) {
 int main(void) {
     cg_test_runner_t runner = {0, 0, 0};
     CG_TEST_RUN(&runner, test_lower_fixture_overview);
+    CG_TEST_RUN(&runner, test_lower_globals);
     CG_TEST_RUN(&runner, test_lower_clamp_value);
     CG_TEST_RUN(&runner, test_lower_sum_buffers);
     CG_TEST_RUN(&runner, test_lower_make_account);

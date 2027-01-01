@@ -118,6 +118,19 @@ static size_t object_of(const cg_pt_solution_t *solution, const cg_ir_variable_t
     return CG_PT_NO_INDEX;
 }
 
+/* Finds the GLOBAL object standing for the global variable `var`, or
+ * CG_PT_NO_INDEX. */
+static size_t global_object_of(const cg_pt_solution_t *solution, const cg_ir_variable_t *var) {
+    for (size_t idx = 0; idx < solution->node_count; idx++) {
+        const cg_pt_node_t *node = &solution->nodes[idx];
+        if (node->kind == CG_PT_NODE_OBJECT && node->object_kind == CG_PT_OBJECT_GLOBAL &&
+            node->variable == var) {
+            return node->index;
+        }
+    }
+    return CG_PT_NO_INDEX;
+}
+
 static bool node_points_to(const cg_pt_node_t *node, size_t object) {
     for (size_t idx = 0; idx < node->point_to_count; idx++) {
         if (node->points_to[idx] == object) {
@@ -213,6 +226,56 @@ static int test_address_of_and_copy_chain(cg_test_runner_t *runner) {
     CG_TEST_ASSERT(runner, cg_pt_may_alias(solution, var_p, var_q));
     CG_TEST_ASSERT(runner, cg_pt_may_alias(solution, var_p, var_p));
     CG_TEST_ASSERT(runner, !cg_pt_may_alias(solution, var_p, var_b));
+
+    cg_pt_solution_free(solution);
+    env_free(&env);
+    return 0;
+}
+
+/* Global storage: `&g` resolves to the GLOBAL object of the global variable,
+ * and a pointer flowing into a global carries its target. */
+static int test_global_objects(cg_test_runner_t *runner) {
+    pt_env_t env;
+    CG_TEST_ASSERT(runner, env_init(&env));
+    cg_ir_function_t *func = add_function(&env, "f", true);
+    cg_ir_variable_t *var_a = add_local(&env, func, "a", env.int_type, 2);
+    cg_ir_variable_t *var_p = add_local(&env, func, "p", env.ptr_type, 2);
+    cg_ir_variable_t *var_q = add_local(&env, func, "q", env.ptr_type, 2);
+    cg_ir_variable_t *global_g = cg_ir_variable_new(env.module, "g", env.ptr_type, span_on_line(1));
+    CG_TEST_ASSERT(runner, func != NULL && var_a != NULL && var_p != NULL && var_q != NULL &&
+                               global_g != NULL);
+    CG_TEST_ASSERT(runner, cg_ir_module_add_global(env.module, global_g));
+
+    /* p = &a; g = p; q = &g; */
+    cg_ir_stmt_t *stmt_one =
+        assign(&env, var_ref(&env, var_p, 4), addr_of(&env, var_ref(&env, var_a, 4), 4), 4);
+    cg_ir_stmt_t *stmt_two = assign(&env, var_ref(&env, global_g, 5), var_ref(&env, var_p, 5), 5);
+    cg_ir_stmt_t *stmt_three =
+        assign(&env, var_ref(&env, var_q, 6), addr_of(&env, var_ref(&env, global_g, 6), 6), 6);
+    CG_TEST_ASSERT(runner, stmt_one != NULL && stmt_two != NULL && stmt_three != NULL);
+    cg_ir_stmt_t *body[3] = {stmt_one, stmt_two, stmt_three};
+    CG_TEST_ASSERT(runner, cg_ir_function_set_body(func, block_of(&env, body, 3, 4)));
+
+    cg_pt_solution_t *solution = cg_pt_solve(env.module, NULL);
+    CG_TEST_ASSERT(runner, solution != NULL);
+    CG_TEST_ASSERT(runner, solution->converged);
+
+    size_t object_a = object_of(solution, var_a);
+    size_t object_g = global_object_of(solution, global_g);
+    const cg_pt_node_t *node_g = var_node(solution, global_g);
+    const cg_pt_node_t *node_q = var_node(solution, var_q);
+    CG_TEST_ASSERT(runner, object_a != CG_PT_NO_INDEX && object_g != CG_PT_NO_INDEX &&
+                               node_g != NULL && node_q != NULL);
+
+    const cg_pt_node_t *global_obj = &solution->nodes[object_g];
+    CG_TEST_ASSERT(runner, global_obj->kind == CG_PT_NODE_OBJECT &&
+                               global_obj->object_kind == CG_PT_OBJECT_GLOBAL &&
+                               global_obj->variable == global_g && global_obj->name != NULL &&
+                               strcmp(global_obj->name, "g") == 0);
+    /* g = p carries a's target into the global. */
+    CG_TEST_ASSERT(runner, points_to_only(node_g, object_a));
+    /* q = &g points at the global's storage object. */
+    CG_TEST_ASSERT(runner, points_to_only(node_q, object_g));
 
     cg_pt_solution_free(solution);
     env_free(&env);
@@ -1185,6 +1248,7 @@ int main(void) {
     CG_TEST_RUN(&runner, test_null_module_and_free_null);
     CG_TEST_RUN(&runner, test_empty_module);
     CG_TEST_RUN(&runner, test_address_of_and_copy_chain);
+    CG_TEST_RUN(&runner, test_global_objects);
     CG_TEST_RUN(&runner, test_store_and_load_through_pointer);
     CG_TEST_RUN(&runner, test_unknown_call_result);
     CG_TEST_RUN(&runner, test_allocator_call_heap_objects);

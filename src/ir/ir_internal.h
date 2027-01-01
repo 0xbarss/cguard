@@ -28,6 +28,12 @@ struct cg_ir_module {
     cg_ir_pool_t exprs;
     cg_ir_pool_t stmts;
     cg_ir_pool_t variables;
+    /* Borrowed pointers to the global variables (owned by the `variables`
+     * pool), in insertion order. A plain array, not a pool: the pools free
+     * their items' memory, and these items are owned elsewhere. */
+    cg_ir_variable_t **globals;
+    size_t global_count;
+    size_t global_capacity;
     cg_ir_pool_t functions;
     cg_ir_pool_t strings;
     const cg_ir_type_t *cached_void;

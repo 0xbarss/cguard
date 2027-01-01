@@ -1107,6 +1107,312 @@ static int test_out_param_relay(cg_test_runner_t *runner) {
     return 0;
 }
 
+/* --- Global storage: a store into a global escapes the function's own
+ * resource, and the escape unlinks the exit leak --- */
+
+static int test_global_escape(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void store_global(void) { g = malloc(10); } — g is a module global. */
+    cg_ir_variable_t *global_g = cg_ir_variable_new(env.module, "g", env.ptr_type, span_on_line(1));
+    CG_TEST_ASSERT(runner, global_g != NULL && cg_ir_module_add_global(env.module, global_g));
+    cg_ir_function_t *func = add_function(&env, "store_global", true);
+    cg_ir_expr_t *alloc = alloc_call(&env, 4);
+    cg_ir_stmt_t *store = alloc != NULL ? cg_ir_stmt_assign(env.module, var_ref(&env, global_g, 4),
+                                                            alloc, span_on_line(4))
+                                        : NULL;
+    CG_TEST_ASSERT(runner, func != NULL && alloc != NULL && store != NULL);
+    cg_ir_stmt_t *body_stmts[1] = {store};
+    if (!finish_function(&env, func, body_stmts, 1, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The allocation escapes through the global (module index 0). */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 0, 0);
+    CG_TEST_ASSERT(runner, escape != NULL && escape->mechanism == CG_ESCAPE_MECHANISM_GLOBAL &&
+                               escape->resource == 0 && escape->target == 0 &&
+                               escape->site.begin.line == 4);
+    /* The escape unlinks the function's own exit leak. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1 &&
+                               plain->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(plain);
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Field storage: a store into the field slot of the function's own
+ * object escapes when the base escapes; a base that stays inside the
+ * function keeps the stored value's leak finding --- */
+
+/* `own->data = value` as an assignment statement (field slot 0). */
+static cg_ir_stmt_t *field_store(sum_env_t *env, cg_ir_variable_t *owner, cg_ir_expr_t *value,
+                                 unsigned int line) {
+    cg_ir_expr_t *deref =
+        cg_ir_expr_deref(env->module, var_ref(env, owner, line), span_on_line(line));
+    cg_ir_expr_t *target =
+        deref != NULL ? cg_ir_expr_field(env->module, deref, 0, span_on_line(line)) : NULL;
+    return target != NULL && value != NULL
+               ? cg_ir_stmt_assign(env->module, target, value, span_on_line(line))
+               : NULL;
+}
+
+static int test_field_escape_base_escapes(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void fill_box(void) { void *own = malloc(10); own->data = malloc(20);
+     * return own; } — the base escapes through the return. */
+    cg_ir_function_t *func = add_function(&env, "fill_box", true);
+    cg_ir_variable_t *local_own = add_local(&env, func, "own", env.ptr_type, 3);
+    cg_ir_expr_t *alloc_one = alloc_call(&env, 4);
+    cg_ir_expr_t *alloc_two = alloc_call(&env, 5);
+    cg_ir_stmt_t *alloc_stmt =
+        alloc_one != NULL && local_own != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_own, 4), alloc_one, span_on_line(4))
+            : NULL;
+    cg_ir_stmt_t *store_stmt = field_store(&env, local_own, alloc_two, 5);
+    cg_ir_stmt_t *ret_stmt =
+        local_own != NULL ? return_stmt(&env, var_ref(&env, local_own, 6), 6) : NULL;
+    CG_TEST_ASSERT(runner, func != NULL && alloc_one != NULL && alloc_two != NULL &&
+                               alloc_stmt != NULL && store_stmt != NULL && ret_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[3] = {alloc_stmt, store_stmt, ret_stmt};
+    if (!finish_function(&env, func, body_stmts, 3, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* Two escapes in recording order: the field store (resource 1, field 0,
+     * kept because its base escapes) and the return (resource 0). */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 2);
+    const cg_escape_record_t *field_escape = cg_sum_escape_at(env.summaries, 0, 0);
+    const cg_escape_record_t *return_escape = cg_sum_escape_at(env.summaries, 0, 1);
+    CG_TEST_ASSERT(runner, field_escape != NULL &&
+                               field_escape->mechanism == CG_ESCAPE_MECHANISM_FIELD &&
+                               field_escape->resource == 1 && field_escape->target == 0 &&
+                               field_escape->site.begin.line == 5);
+    CG_TEST_ASSERT(runner, return_escape != NULL &&
+                               return_escape->mechanism == CG_ESCAPE_MECHANISM_RETURN &&
+                               return_escape->resource == 0);
+    /* Both resources escape: no leak findings with the summaries linked. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 2);
+    cg_diag_report_free(plain);
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+static int test_field_escape_base_stays(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void drop_box(void) { void *own = malloc(10); own->data = malloc(20);
+     * free(own); } — the base is released inside the function: the field
+     * dies with it, and the stored value keeps its leak finding. */
+    cg_ir_function_t *func = add_function(&env, "drop_box", true);
+    cg_ir_variable_t *local_own = add_local(&env, func, "own", env.ptr_type, 3);
+    cg_ir_expr_t *alloc_one = alloc_call(&env, 4);
+    cg_ir_expr_t *alloc_two = alloc_call(&env, 5);
+    cg_ir_stmt_t *alloc_stmt =
+        alloc_one != NULL && local_own != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_own, 4), alloc_one, span_on_line(4))
+            : NULL;
+    cg_ir_stmt_t *store_stmt = field_store(&env, local_own, alloc_two, 5);
+    cg_ir_stmt_t *free_own =
+        local_own != NULL ? free_stmt(&env, var_ref(&env, local_own, 6), 6) : NULL;
+    CG_TEST_ASSERT(runner, func != NULL && alloc_one != NULL && alloc_two != NULL &&
+                               alloc_stmt != NULL && store_stmt != NULL && free_own != NULL);
+    cg_ir_stmt_t *body_stmts[3] = {alloc_stmt, store_stmt, free_own};
+    if (!finish_function(&env, func, body_stmts, 3, 3) || !env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The field-escape candidate is dropped: the base does not escape. */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 0) == 0);
+    /* The base is released; the field-stored resource keeps its leak
+     * finding — with and without the summaries linked. */
+    cg_diag_report_t *plain = cg_memory_safety_scan(env.ownership);
+    CG_TEST_ASSERT(runner, plain != NULL && plain->finding_count == 1 &&
+                               plain->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(plain);
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 1 &&
+                               linked->findings[0].kind == CG_DIAG_MEMORY_LEAK);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Callback registration: an external call carrying a function pointer
+ * escapes every argument, past a borrowed-contract declaration --- */
+
+static int test_callback_escape(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void register_cb(void (*cb)(void), void *data); — declaration, no
+     * contract. void on_evt(void) {} — the callback. void use_cb(void) {
+     * void *d = malloc(8); register_cb(on_evt, d); } */
+    cg_ir_function_t *register_cb = add_function(&env, "register_cb", false);
+    cg_ir_function_t *on_evt = add_function(&env, "on_evt", true);
+    cg_ir_function_t *use_cb = add_function(&env, "use_cb", true);
+    cg_ir_variable_t *local_d = add_local(&env, use_cb, "d", env.ptr_type, 4);
+    cg_ir_expr_t *alloc = alloc_call(&env, 5);
+    cg_ir_stmt_t *alloc_stmt =
+        alloc != NULL && local_d != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_d, 5), alloc, span_on_line(5))
+            : NULL;
+    cg_ir_expr_t *callback_ref = cg_ir_expr_func_ref(env.module, "on_evt", NULL, span_on_line(6));
+    cg_ir_expr_t *args[2] = {callback_ref, local_d != NULL ? var_ref(&env, local_d, 6) : NULL};
+    cg_ir_expr_t *register_call =
+        callback_ref != NULL && args[1] != NULL ? call_fn(&env, "register_cb", args, 2, 6) : NULL;
+    cg_ir_stmt_t *reg_call_stmt =
+        register_call != NULL ? cg_ir_stmt_expr(env.module, register_call, span_on_line(6)) : NULL;
+    CG_TEST_ASSERT(runner, register_cb != NULL && on_evt != NULL && use_cb != NULL &&
+                               local_d != NULL && alloc_stmt != NULL && reg_call_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc_stmt, reg_call_stmt};
+    /* CFGs in function order: the declaration, the callback, the user. */
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, register_cb) && env_add_cfg(&env, on_evt) &&
+                               finish_function(&env, use_cb, body_stmts, 2, 4));
+    if (!env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The declaration stays an unresolved call site (explicit uncertainty). */
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 2) == 1);
+    const cg_sum_unresolved_call_t *unresolved = cg_sum_unresolved_call_at(env.summaries, 2, 0);
+    CG_TEST_ASSERT(runner, unresolved != NULL && unresolved->callee_name != NULL &&
+                               strcmp(unresolved->callee_name, "register_cb") == 0 &&
+                               !unresolved->indirect);
+    /* The data argument escapes under the callback mechanism. */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 2) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 2, 0);
+    CG_TEST_ASSERT(runner, escape != NULL && escape->mechanism == CG_ESCAPE_MECHANISM_CALLBACK &&
+                               escape->resource == 0 && escape->callee_name != NULL &&
+                               strcmp(escape->callee_name, "register_cb") == 0);
+    /* The escape unlinks the exit leak. */
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
+static int test_callback_borrow_override(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* A contracted callee with a borrowed data parameter still escapes the
+     * argument when the call is a callback registration. */
+    cg_contract_registry_t *registry = registry_from_text(
+        "[functions.register2]\nparameters = [\n{ index = 1, behavior = \"borrow\" }\n]\n");
+    if (registry == NULL) {
+        env_free(&env);
+        return 1;
+    }
+    env.contracts = registry;
+    cg_ir_function_t *register2 = add_function(&env, "register2", false);
+    cg_ir_function_t *on_evt = add_function(&env, "on_evt", true);
+    cg_ir_function_t *use2 = add_function(&env, "use2", true);
+    cg_ir_variable_t *local_d = add_local(&env, use2, "d", env.ptr_type, 4);
+    cg_ir_expr_t *alloc = alloc_call(&env, 5);
+    cg_ir_stmt_t *alloc_stmt =
+        alloc != NULL && local_d != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_d, 5), alloc, span_on_line(5))
+            : NULL;
+    cg_ir_expr_t *callback_ref = cg_ir_expr_func_ref(env.module, "on_evt", NULL, span_on_line(6));
+    cg_ir_expr_t *args[2] = {callback_ref, local_d != NULL ? var_ref(&env, local_d, 6) : NULL};
+    cg_ir_expr_t *register_call =
+        callback_ref != NULL && args[1] != NULL ? call_fn(&env, "register2", args, 2, 6) : NULL;
+    cg_ir_stmt_t *reg_call_stmt =
+        register_call != NULL ? cg_ir_stmt_expr(env.module, register_call, span_on_line(6)) : NULL;
+    CG_TEST_ASSERT(runner, register2 != NULL && on_evt != NULL && use2 != NULL && local_d != NULL &&
+                               alloc_stmt != NULL && reg_call_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc_stmt, reg_call_stmt};
+    /* CFGs in function order: the declaration, the callback, the user. */
+    CG_TEST_ASSERT(runner, env_add_cfg(&env, register2) && env_add_cfg(&env, on_evt) &&
+                               finish_function(&env, use2, body_stmts, 2, 4));
+    if (!env_solve(&env)) {
+        cg_contract_registry_free(registry);
+        env_free(&env);
+        return 1;
+    }
+    /* The contract resolves the call (no uncertainty), but the callback
+     * registration escapes the borrowed argument anyway. */
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 2) == 0);
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 2) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 2, 0);
+    CG_TEST_ASSERT(runner, escape != NULL && escape->mechanism == CG_ESCAPE_MECHANISM_CALLBACK &&
+                               escape->resource == 0);
+    cg_contract_registry_free(registry);
+    env_free(&env);
+    return 0;
+}
+
+/* --- Declaration uncertainty: a call to a body-less declaration without a
+ * contract model records the unresolved call site and escapes its
+ * arguments --- */
+
+static int test_declaration_uncertainty(cg_test_runner_t *runner) {
+    sum_env_t env;
+    if (!env_init(&env)) {
+        return 1;
+    }
+    /* void ext_sink(void *p); — declaration, no contract. void user(void) {
+     * void *d = malloc(8); ext_sink(d); } */
+    cg_ir_function_t *ext_sink = add_function(&env, "ext_sink", false);
+    cg_ir_function_t *user = add_function(&env, "user", true);
+    cg_ir_variable_t *local_d = add_local(&env, user, "d", env.ptr_type, 4);
+    cg_ir_expr_t *alloc = alloc_call(&env, 5);
+    cg_ir_stmt_t *alloc_stmt =
+        alloc != NULL && local_d != NULL
+            ? cg_ir_stmt_assign(env.module, var_ref(&env, local_d, 5), alloc, span_on_line(5))
+            : NULL;
+    cg_ir_expr_t *d_ref = local_d != NULL ? var_ref(&env, local_d, 6) : NULL;
+    cg_ir_stmt_t *sink_call_stmt = d_ref != NULL ? call_stmt(&env, "ext_sink", d_ref, 6) : NULL;
+    CG_TEST_ASSERT(runner, ext_sink != NULL && user != NULL && local_d != NULL &&
+                               alloc_stmt != NULL && d_ref != NULL && sink_call_stmt != NULL);
+    cg_ir_stmt_t *body_stmts[2] = {alloc_stmt, sink_call_stmt};
+    /* CFGs in function order: the declaration, the user. */
+    CG_TEST_ASSERT(runner,
+                   env_add_cfg(&env, ext_sink) && finish_function(&env, user, body_stmts, 2, 4));
+    if (!env_solve(&env)) {
+        env_free(&env);
+        return 1;
+    }
+    /* The unmodeled callee records its uncertainty, naming the declaration. */
+    CG_TEST_ASSERT(runner, cg_sum_unresolved_call_count(env.summaries, 1) == 1);
+    const cg_sum_unresolved_call_t *unresolved = cg_sum_unresolved_call_at(env.summaries, 1, 0);
+    CG_TEST_ASSERT(runner, unresolved != NULL && unresolved->callee_name != NULL &&
+                               strcmp(unresolved->callee_name, "ext_sink") == 0 &&
+                               !unresolved->indirect);
+    /* The argument escapes to the unmodeled callee (no callback here). */
+    CG_TEST_ASSERT(runner, cg_sum_escape_count(env.summaries, 1) == 1);
+    const cg_escape_record_t *escape = cg_sum_escape_at(env.summaries, 1, 0);
+    CG_TEST_ASSERT(runner, escape != NULL &&
+                               escape->mechanism == CG_ESCAPE_MECHANISM_EXTERNAL_CALL &&
+                               escape->resource == 0 && escape->callee_name != NULL &&
+                               strcmp(escape->callee_name, "ext_sink") == 0);
+    /* The escape unlinks the exit leak. */
+    cg_diag_report_t *linked = cg_memory_safety_scan_with_summaries(env.ownership, env.summaries);
+    CG_TEST_ASSERT(runner, linked != NULL && linked->finding_count == 0);
+    cg_diag_report_free(linked);
+    env_free(&env);
+    return 0;
+}
+
 /* --- Resolved indirect call: a function pointer bound within the body
  * resolves to its target and forwards through it --- */
 
@@ -1691,6 +1997,12 @@ int main(void) {
     CG_TEST_RUN(&runner, test_recursive_summary_iteration);
     CG_TEST_RUN(&runner, test_out_param_escape);
     CG_TEST_RUN(&runner, test_out_param_relay);
+    CG_TEST_RUN(&runner, test_global_escape);
+    CG_TEST_RUN(&runner, test_field_escape_base_escapes);
+    CG_TEST_RUN(&runner, test_field_escape_base_stays);
+    CG_TEST_RUN(&runner, test_callback_escape);
+    CG_TEST_RUN(&runner, test_callback_borrow_override);
+    CG_TEST_RUN(&runner, test_declaration_uncertainty);
     CG_TEST_RUN(&runner, test_indirect_resolved);
     CG_TEST_RUN(&runner, test_indirect_unresolved);
     CG_TEST_RUN(&runner, test_external_escape);

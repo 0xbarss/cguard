@@ -34,6 +34,7 @@ typedef struct cg_extract_ctx {
     CXTranslationUnit cx_unit;
     CXFile main_file;
     size_t function_cap;
+    size_t global_cap;
     bool oom;
     /*
      * Guard against cyclic record types (e.g. `struct node { struct node *next; }`):
@@ -2208,6 +2209,23 @@ static bool cg_extract_function(CXCursor cursor, cg_extract_ctx_t *ctx) {
     return true;
 }
 
+static bool cg_append_global(cg_extract_ctx_t *ctx, cg_ast_variable_t *variable) {
+    if (ctx->unit->global_count == ctx->global_cap) {
+        size_t new_capacity = ctx->global_cap == 0 ? 8 : ctx->global_cap * 2;
+        cg_ast_variable_t **grown = (cg_ast_variable_t **)realloc((void *)ctx->unit->globals,
+                                                                  new_capacity * sizeof(*grown));
+        if (grown == NULL) {
+            ctx->oom = true;
+            return false;
+        }
+        ctx->unit->globals = grown;
+        ctx->global_cap = new_capacity;
+    }
+    ctx->unit->globals[ctx->unit->global_count] = variable;
+    ctx->unit->global_count++;
+    return true;
+}
+
 static enum CXChildVisitResult cg_top_level_visitor(CXCursor cursor, CXCursor parent,
                                                     CXClientData client_data) {
     (void)parent;
@@ -2215,13 +2233,29 @@ static enum CXChildVisitResult cg_top_level_visitor(CXCursor cursor, CXCursor pa
     if (ctx->oom) {
         return CXChildVisit_Break;
     }
-    if (cursor.kind != CXCursor_FunctionDecl) {
+    if (cursor.kind != CXCursor_FunctionDecl && cursor.kind != CXCursor_VarDecl) {
         return CXChildVisit_Continue;
     }
     if (!cg_cursor_in_main_file(cursor, ctx->main_file)) {
         return CXChildVisit_Continue;
     }
-    if (!cg_extract_function(cursor, ctx)) {
+    if (cursor.kind == CXCursor_FunctionDecl) {
+        if (!cg_extract_function(cursor, ctx)) {
+            ctx->oom = true;
+            return CXChildVisit_Break;
+        }
+        return CXChildVisit_Continue;
+    }
+    /* File-scope variable: a global storage location. The initializer is
+     * captured into the AST, but lowering does not model a global's initial
+     * value — only in-function assignments carry values into the analysis. */
+    cg_ast_variable_t *variable = cg_extract_variable(cursor, ctx);
+    if (variable == NULL) {
+        ctx->oom = true;
+        return CXChildVisit_Break;
+    }
+    if (!cg_append_global(ctx, variable)) {
+        cg_frontend_ast_variable_free(variable);
         ctx->oom = true;
         return CXChildVisit_Break;
     }
